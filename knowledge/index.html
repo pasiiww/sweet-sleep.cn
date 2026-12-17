@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>知屿 · 知识库工作台</title><link rel="stylesheet" href="/knowledge/style.css?v=20261217-govern"><script src="/knowledge/app.js?v=20261217-govern" defer></script><script src="/knowledge/governance.js?v=20261217-govern" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>知屿 · 知识库工作台</title><link rel="stylesheet" href="/knowledge/style.css?v=20261217-govern"><script src="/knowledge/app.js?v=20261217-split" defer></script><script src="/knowledge/governance.js?v=20261217-govern" defer></script></head>
 <body>
 <div id="login" class="login-shell"><form id="login-form" class="login-card"><div class="brand-icon">知</div><div class="eyebrow">SWEET SLEEP / KNOWLEDGE</div><h1>让知识，随问即用。</h1><p>管理你的知识，连接大模型的每一次回答。</p><label>管理密钥<input id="token" type="password" required autocomplete="current-password" placeholder="输入你的后台访问密钥"></label><button class="primary" type="submit">进入知识库 <span>↗</span></button><p id="login-error" class="error" role="alert"></p><small>密钥仅保存在当前页面内存中，刷新后需要重新登录。</small></form><div class="login-note">KNOWLEDGE, CONNECTED.</div></div>
 <div id="workspace" class="workspace" hidden>
@@ -87,6 +87,10 @@
           <span class="hint">关闭后批次仍会记录 Trace 并结单，但不调用印象模型、不写入群友印象；普通对话记忆保持不变。</span>
           <label class="checkbox"><input id="impression-harassment-recall-enabled" type="checkbox">启用自动印象审核的性骚扰撤回</label>
           <span class="hint">默认关闭；关闭时仍会审核并记录 Trace，不调用撤回接口。观察命中准确率后可在这里开启。</span>
+          <div class="harassment-mute-config">
+            <label>拆分消息检测（秒）<input id="sensitive-split-seconds" type="number" min="0" max="120" step="1" value="120" required></label>
+            <span class="hint">每条新消息都与同群同一成员最近的发言一起检测，含本条最多 6 条。只撤回组成敏感词的消息，整组计一次。默认 120 秒，填 0 只检查单条消息。</span>
+          </div>
           <div class="harassment-mute-config">
             <label class="checkbox"><input id="harassment-mute-enabled" type="checkbox">启用自动禁言</label>
             <div class="harassment-mute-controls">

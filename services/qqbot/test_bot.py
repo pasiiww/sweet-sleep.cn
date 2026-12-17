@@ -429,6 +429,85 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         message.reply.assert_not_awaited()
         self.assertTrue(self.seen.claim('group:plain-group'))
 
+    async def test_split_recall_only_contributors_one_strike_even_if_a_recall_fails(self):
+        self.retriever.moderation_settings = AsyncMock(return_value={
+            'sensitive_words':['(蓝/青)星光'], 'sensitive_word_expansions':[['蓝星光','青星光']],
+            'harassment_mute_enabled':True, 'harassment_mute_threshold':2})
+        self.retriever.report_moderation_recall = AsyncMock(return_value=True)
+        self.bot.recall_group_message = AsyncMock(side_effect=[RuntimeError('unavailable'),{},{}])
+        self.bot.mute_group_member = AsyncMock()
+        for item in [self.identified('完全无关','ok'),self.identified('今天青','first'),
+                     self.identified('插话','other',user='user2'),self.identified('！','punct'),
+                     self.identified('星','second')]:
+            await self.bot.on_group_message_create(item)
+        end=self.identified('光啦','third')
+        await asyncio.gather(self.bot.on_group_message_create(end),self.bot.on_group_at_message_create(end))
+        await self.bot.on_group_message_create(self.identified('星','second'))
+        self.assertEqual([c.args for c in self.bot.recall_group_message.await_args_list],
+                         [('group1','first'),('group1','second'),('group1','third')])
+        self.retriever.report_moderation_recall.assert_awaited_once()
+        _,terms,_,trace=self.retriever.report_moderation_recall.call_args.args
+        self.assertEqual(terms,['(蓝/青)星光'])
+        self.assertEqual(trace['fragment_ids'],['first','second','third'])
+        self.assertNotIn('插话',trace['content'])
+        self.assertNotIn('完全无关',trace['content'])
+        self.bot.mute_group_member.assert_not_awaited()
+        self.assertEqual(self.seen.conn.execute('SELECT count(*) FROM harassment_strikes').fetchone()[0],1)
+        for table in ['summary_messages','group_context_messages','impression_messages']:
+            ids={r[0] for r in self.seen.conn.execute('SELECT message_id FROM '+table)}
+            self.assertFalse(ids & {'first','second','third'})
+            self.assertTrue({'ok','other'} <= ids)
+        self.retriever.search.assert_not_awaited()
+
+    async def test_split_never_joins_other_groups_members_or_missing_identity(self):
+        self.retriever.moderation_words=AsyncMock(return_value=['abc'])
+        self.bot.recall_group_message=AsyncMock()
+        for user,group,mid,content in [('u','g','one','a'),('v','g','two','bc'),
+                ('u','h','three','bc'),('','g','four','a'),('','g','five','bc')]:
+            self.assertFalse(await self.bot.moderate_group_message(self.identified(content,mid,user,group)))
+        self.bot.recall_group_message.assert_not_awaited()
+        self.assertTrue(await self.bot.moderate_group_message(self.identified('bc','six','u','g')))
+        self.assertEqual([call.args for call in self.bot.recall_group_message.await_args_list],
+                         [('g','one'),('g','six')])
+
+    def test_six_message_sliding_window_and_two_minute_cutoff(self):
+        from bot import SplitWordWindow, SPLIT_MESSAGE_LIMIT, SPLIT_WINDOW_SECONDS
+        self.assertEqual((SPLIT_MESSAGE_LIMIT,SPLIT_WINDOW_SECONDS),(6,120))
+        def run(messages,word,seconds=120):
+            window=SplitWordWindow()
+            for t,mid,text in messages:
+                with patch('bot.time.monotonic',return_value=t):
+                    hits,parts=window.check(('g','u'),mid,text,[word],None,seconds,t)
+            return hits,[p.mid for p in parts]
+        seq=[(n,str(n),x) for n,x in enumerate('abcdefg')]
+        self.assertEqual(run(seq,'abcdefg'),([],[]))
+        pictures = [(n,str(n),'') for n in range(1,6)]
+        self.assertEqual(run([(0,'a','a'),*pictures,(6,'b','b')],'ab'),([],[]))
+        self.assertEqual(run([(0,'a','a'),*pictures[:4],(5,'b','b')],'ab'),(['ab'],['a']))
+        self.assertEqual(run(seq,'bcdefg'),(['bcdefg'],['1','2','3','4','5']))
+        self.assertEqual(run([(0,'a','a'),(120,'b','b')],'ab'),(['ab'],['a']))
+        self.assertEqual(run([(0,'a','a'),(121,'b','b')],'ab'),([],[]))
+        self.assertEqual(run([(0,'a','a'),(80,'b','b'),(130,'c','c')],'abc'),([],[]))
+        self.assertEqual(run([(0,'a','a'),(80,'b','b'),(130,'c','c')],'bc'),(['bc'],['b']))
+        self.assertEqual(run([(0,'a','a'),(1,'b','b')],'ab',0),([],[]))
+        self.assertEqual(run([(0,'a','ab')],'ab',0),(['ab'],[]))
+
+    def test_split_normalization_boundaries_and_deduplication(self):
+        from bot import SplitWordWindow
+        def run(messages,term):
+            window=SplitWordWindow()
+            for mid,text in messages:
+                result=window.check(('g','u'),mid,text,[term],None,120,1)
+            return result[0],[p.mid for p in result[1]]
+        self.assertEqual(run([('a','前缀Ｃ'),('a','前缀Ｃ'),('b','B.z')],'cbz'),(['cbz'],['a']))
+        self.assertEqual(run([('a','c'),('a','c'),('b','bz')],'ccbz'),([],[]))
+        self.assertEqual(run([('a','🐍'),('b','米'),('c','青')],'🐍米青'),(['🐍米青'],['a','b']))
+        self.assertEqual(run([('a','（'),('b','星）')],'(星)'),(['(星)'],['a']))
+        for sep in ('https://example.org/abc','<@!name>'):
+            self.assertEqual(run([('a','c'),('gap',sep),('c','bz')],'cbz'),([],[]))
+        self.assertEqual(run([('a','cb'),('b','cbz')],'cbz'),(['cbz'],[]))
+        self.assertEqual(run([('a','c'),('b','bz https://example.org')],'cbz'),(['cbz'],['a']))
+
     async def test_sensitive_word_recall_and_count_are_idempotent(self):
         self.retriever.moderation_words = AsyncMock(return_value=['cbz', 'jb'])
         self.retriever.report_moderation_recall = AsyncMock(return_value=True)

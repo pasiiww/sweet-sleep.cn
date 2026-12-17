@@ -828,6 +828,11 @@ def record_moderation_trace(c, data):
                               'terms': terms, 'candidates': candidates,
                               'action': 'recall_triggered'},
                'retrievals': [], 'model_calls': []}
+    fragment_ids = meta.get('fragment_ids')
+    if (isinstance(fragment_ids,list) and 2 <= len(fragment_ids) <= 6
+            and fragment_ids[-1] == message_id and all(isinstance(v,str) and
+            re.fullmatch(r'[A-Za-z0-9_.!:-]{1,200}',v) for v in fragment_ids)):
+        details['moderation']['fragment_ids'] = fragment_ids
     details = traces.redact(details, secrets_to_hide)
     answer = f'命中敏感词：{terms_text}。已触发撤回流程；实际撤回结果请查看机器人服务日志。'
     traces.finish(c, trace_id, {'mode': 'moderation', 'reason': 'sensitive_word_triggered',
@@ -901,6 +906,8 @@ def api(method, path, data, params):
             with execution_budget.locked(WRITE_LOCK), db() as c:
                 cfg = answer_config(c)
                 cfg['sensitive_words'] = words
+                cfg['sensitive_split_seconds'] = integer(data,'sensitive_split_seconds',
+                                                         cfg.get('sensitive_split_seconds',120),0,120)
                 if warning_enabled is not None:
                     cfg['harassment_warning_enabled'] = warning_enabled
                 if mute_enabled is not None:
@@ -924,6 +931,7 @@ def api(method, path, data, params):
                 c.execute('UPDATE app_settings SET value=? WHERE name=?',
                           (json.dumps(cfg, ensure_ascii=False), 'answer'))
             return {'sensitive_words': words,
+                    'sensitive_split_seconds': cfg['sensitive_split_seconds'],
                     'sensitive_word_expansions': moderation.expand_sensitive_words(words),
                     'harassment_warning_enabled': cfg.get('harassment_warning_enabled', True),
                     'impression_harassment_recall_enabled': cfg.get('impression_harassment_recall_enabled', False),
@@ -937,6 +945,7 @@ def api(method, path, data, params):
                 cfg = answer_config(c)
                 words = cfg.get('sensitive_words', answers.DEFAULT_SENSITIVE_WORDS)
                 return {'sensitive_words': words,
+                        'sensitive_split_seconds': cfg.get('sensitive_split_seconds',120),
                         'sensitive_word_expansions': moderation.expand_sensitive_words(words),
                         'harassment_warning_enabled': cfg.get('harassment_warning_enabled', True),
                         'impression_harassment_recall_enabled': cfg.get('impression_harassment_recall_enabled', False),
@@ -1258,6 +1267,7 @@ def api(method, path, data, params):
                        'keyword_prompt': string(data, 'keyword_prompt', 12000, True) if 'keyword_prompt' in data else cfg['keyword_prompt'],
                        'group_welcome': string(data, 'group_welcome', 1000, True) if 'group_welcome' in data else cfg['group_welcome'],
                        'sensitive_words': words,
+                       'sensitive_split_seconds': cfg.get('sensitive_split_seconds',120),
                        'harassment_warning_enabled': harassment_warning_enabled,
                        'impression_harassment_recall_enabled': cfg.get('impression_harassment_recall_enabled', False),
                        'impression_harassment_review_enabled': cfg.get('impression_harassment_review_enabled', True),

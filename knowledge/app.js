@@ -580,6 +580,7 @@ async function loadModerationSettings() {
   $('impression-harassment-review-enabled').checked = cfg.impression_harassment_review_enabled !== false;
   $('impression-maintenance-enabled').checked = cfg.impression_maintenance_enabled !== false;
   $('impression-harassment-recall-enabled').checked = cfg.impression_harassment_recall_enabled === true;
+  $('sensitive-split-seconds').value = cfg.sensitive_split_seconds ?? 120;
   $('harassment-mute-enabled').checked = cfg.harassment_mute_enabled === true;
   $('harassment-mute-threshold').value = cfg.harassment_mute_threshold ?? 3;
   $('harassment-mute-duration').value = cfg.harassment_mute_duration_minutes ?? 10;
@@ -734,12 +735,15 @@ $('moderation-bulk-submit').onclick = () => busy($('moderation-bulk-submit'), as
 });
 $('moderation-settings-form').onsubmit = event => { event.preventDefault(); busy(event.submitter, async () => {
   if (moderationRules.reduce((sum,rule)=>sum + ruleExpansionCount(rule),0) > 2000) throw new Error('规则组合总数不能超过2000种');
+  const splitSeconds = $('sensitive-split-seconds').valueAsNumber;
+  if (!Number.isInteger(splitSeconds) || splitSeconds < 0 || splitSeconds > 120) throw new Error('拆分消息检测时间应为 0 至 120 秒的整数');
   const muteThreshold = Number($('harassment-mute-threshold').value);
   const muteDuration = Number($('harassment-mute-duration').value);
   if (!Number.isInteger(muteThreshold) || muteThreshold < 1 || muteThreshold > 20) throw new Error('触发次数需为1至20之间的整数');
   if (!Number.isInteger(muteDuration) || muteDuration < 1 || muteDuration > 1440) throw new Error('禁言时长需为1至1440分钟');
   const result = await api('moderation-settings', 'PUT', {
     sensitive_words:moderationRules,
+    sensitive_split_seconds:splitSeconds,
     harassment_warning_enabled:$('harassment-warning-enabled').checked,
     impression_harassment_review_enabled:$('impression-harassment-review-enabled').checked,
     impression_maintenance_enabled:$('impression-maintenance-enabled').checked,

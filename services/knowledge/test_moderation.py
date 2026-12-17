@@ -27,6 +27,16 @@ class ModerationTests(unittest.TestCase):
             'handoff_groups': {}, 'sensitive_words': words,
         })
 
+    def test_split_window_defaults_and_persists_when_other_settings_change(self):
+        self.assertEqual(self.call('GET','moderation-settings')['sensitive_split_seconds'],120)
+        for seconds in (0,12,120):
+            self.call('PUT','moderation-settings',{'sensitive_words':['abc'],'sensitive_split_seconds':seconds})
+            self.configure(['abc'])
+            self.assertEqual(self.call('GET','moderation-settings')['sensitive_split_seconds'],seconds)
+        for bad in (False,-1,121,'12'):
+            with self.assertRaises(app.Problem):
+                self.call('PUT','moderation-settings',{'sensitive_words':[],'sensitive_split_seconds':bad})
+
     def test_cbz_is_default_and_admin_can_edit_or_disable_terms(self):
         self.assertEqual(self.call('GET', 'answer-settings')['sensitive_words'], answers.DEFAULT_SENSITIVE_WORDS)
         moderation_settings = self.call('GET', 'moderation-settings')
@@ -134,7 +144,7 @@ class ModerationTests(unittest.TestCase):
         payload = {
             'event_hash': '9' * 64, 'terms': ['cbz'], 'candidates': ['新短语'],
             'trace_meta': {'kb_id': kb_id, 'group_id': 'group_1', 'user_id': 'user_2',
-                           'message_id': 'message.3', 'content': '有人发了 cbz'},
+                           'message_id': 'message.3', 'content': '有人发了 cbz', 'fragment_ids':['message.2','message.3']},
         }
         first = self.call('POST', 'moderation-recalls', payload)
         second = self.call('POST', 'moderation-recalls', payload)
@@ -154,6 +164,7 @@ class ModerationTests(unittest.TestCase):
             import json
             details = json.loads(row['details'])
             self.assertEqual(details['moderation']['message_id'], 'message.3')
+            self.assertEqual(details['moderation']['fragment_ids'],['message.2','message.3'])
             self.assertEqual(details['moderation']['terms'], ['cbz'])
             self.assertEqual(details['moderation']['candidates'], ['新短语'])
             self.assertEqual(c.execute("SELECT count(*) FROM answer_traces WHERE mode='moderation'").fetchone()[0], 1)

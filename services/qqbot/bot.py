@@ -1,5 +1,8 @@
 """QQ knowledge retrieval demo using Tencent's qq-botpy 1.2.1."""
 import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -39,6 +42,8 @@ SEXUAL_HARASSMENT_TERMS = (
     '上你', '日你', '睡你', '插你', '摸你胸', '摸你下面', '舔你', '和你做爱',
     '跟你做爱', '约你炮',
 )
+SPLIT_WINDOW_SECONDS = 120
+SPLIT_MESSAGE_LIMIT = 6
 HARASSMENT_WINDOW_SECONDS = 10 * 60
 HARASSMENT_WARNING_AFTER = 3
 HARASSMENT_WARNING_MESSAGE = '请不要对机器人进行性骚扰哦～这是一次提醒，请友善交流。'
@@ -185,10 +190,25 @@ def normalize_moderation_text(text, profile=None):
     return ''.join(result)
 
 
-def sensitive_word_matches(content, words, expansions=None):
-    parts = moderation_text_parts(content)
-    matches = []
+@lru_cache(maxsize=4096)
+def normalized_rule(variant):
+    profile = moderation_keyword_profile(variant)
+    return profile, normalize_moderation_text(variant, profile)
+
+
+@dataclass(frozen=True)
+class MessageTail:
+    mid: str
+    text: str
+    received: float
+    sent: float
+
+
+def match_parts(parts, words, expansions, previous=()):
+    """Match within the message and across its first boundary, retaining contributing IDs."""
+    matches, contributing = [], set()
     text_by_profile = {}
+    boundaries = {}
     for index, word in enumerate(words):
         if not isinstance(word, str) or not word:
             continue
@@ -198,18 +218,90 @@ def sensitive_word_matches(content, words, expansions=None):
         for variant in variants:
             if not isinstance(variant, str):
                 continue
-            profile = moderation_keyword_profile(variant)
-            normalized_variant = normalize_moderation_text(variant, profile)
+            profile, normalized_variant = normalized_rule(variant)
             if not normalized_variant:
                 continue
             if profile not in text_by_profile:
                 text_by_profile[profile] = [normalize_moderation_text(part, profile) for part in parts]
-            if any(normalized_variant in text for text in text_by_profile[profile]):
+            current = text_by_profile[profile]
+            if any(normalized_variant in text for text in current):
                 matched = True
-                break
+                if not previous:
+                    break
+            if not previous or not current[0] or len(normalized_variant) < 2:
+                continue
+            if profile not in boundaries:
+                tails = [(row.mid, normalize_moderation_text(row.text, profile)) for row in previous]
+                prefix = ''.join(text for _, text in tails)
+                boundaries[profile] = (tails, prefix)
+            tails, prefix = boundaries[profile]
+            # Neither side alone may satisfy this match. Only a suffix of the
+            # older text and a prefix of the incoming text can cross the join.
+            width = len(normalized_variant) - 1
+            left = prefix[-width:]
+            start = (left + current[0][:width]).find(normalized_variant)
+            if start < 0:
+                continue
+            matched = True
+            needed = len(left) - start
+            for mid, text in reversed(tails):
+                if text:
+                    contributing.add(mid)
+                    needed -= len(text)
+                    if needed <= 0:
+                        break
         if matched:
             matches.append(word)
-    return matches
+    return matches, [row for row in previous if row.mid in contributing]
+
+
+def sensitive_word_matches(content, words, expansions=None):
+    return match_parts(moderation_text_parts(content), words, expansions)[0]
+
+
+class SplitWordWindow:
+    """Short-lived suffixes only. The synchronous update precedes all recall awaits."""
+    def __init__(self):
+        self.recent = OrderedDict()
+        self.rules = None
+
+    def expire(self, seconds):
+        now = time.monotonic()
+        while self.recent:
+            oldest = next(iter(self.recent))
+            if now - self.recent[oldest][-1].received <= seconds:
+                break
+            self.recent.popitem(last=False)
+        return now
+
+    def check(self, key, mid, content, words, expansions, seconds, sent, *, stop=False):
+        rules = (seconds, words, expansions)
+        if self.rules != rules:
+            self.recent.clear()
+            self.rules = rules
+        now = self.expire(seconds)
+        if not words or not seconds or not mid or not all(key):
+            return sensitive_word_matches(content, words, expansions), []
+        previous = [row for row in self.recent.get(key, ())
+                    if now - row.received <= seconds and 0 <= sent - row.sent <= seconds]
+        if any(row.mid == mid for row in previous):
+            # QQ may deliver both the full event and the bot-mention event.
+            if stop:
+                self.recent.pop(key, None)
+            return sensitive_word_matches(content, words, expansions), []
+        parts = moderation_text_parts(content)
+        matches, fragments = match_parts(parts, words, expansions, previous)
+        self.recent.pop(key, None)
+        if not matches and not stop:
+            # URLs and mention tags remain hard separators, just as in a single message.
+            if len(parts) > 1:
+                previous = []
+            # Even a picture-only message consumes one slot, but contributes no text.
+            previous.append(MessageTail(mid, parts[-1][-512:], now, sent))
+            self.recent[key] = previous[-(SPLIT_MESSAGE_LIMIT - 1):]
+            if len(self.recent) > 2048:
+                self.recent.popitem(last=False)
+        return matches, fragments
 
 
 def reply_image_attachment(message):
@@ -341,6 +433,21 @@ class SeenMessages:
         with self.conn:
             self.conn.execute('DELETE FROM seen WHERE expires<?', (time.time(),))
             return self.conn.execute('INSERT OR IGNORE INTO seen VALUES(?,?)', (key, time.time() + 86400)).rowcount == 1
+
+    def moderated(self, group, mid):
+        if not group or not mid:
+            return False
+        return self.conn.execute('SELECT 1 FROM seen WHERE id=? AND expires>=?',
+                                 ('moderation:' + group + ':' + mid, time.time())).fetchone() is not None
+
+    def discard_fragments(self, group, ids):
+        # Remove only matched message IDs from still-local downstream queues.
+        with self.conn:
+            pairs = [(group, mid) for mid in ids]
+            for table in ('group_context_messages', 'summary_messages', 'impression_messages'):
+                self.conn.executemany(f'DELETE FROM {table} WHERE group_id=? AND message_id=?', pairs)
+            if self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_outbox'").fetchone():
+                self.conn.executemany('DELETE FROM learning_outbox WHERE id=?', [(group+':'+mid,) for mid in ids])
 
     def record_moderation_recall(self, event_hash, terms, candidates=(), trace_meta=None):
         with self.conn:
@@ -732,6 +839,9 @@ class Retriever:
                                for group in expansions)
                         or sum(len(group) for group in expansions) > 2000):
                     raise RuntimeError('Invalid sensitive word expansions')
+                split_seconds = data.get('sensitive_split_seconds', SPLIT_WINDOW_SECONDS)
+                if type(split_seconds) is not int or not 0 <= split_seconds <= 120:
+                    raise RuntimeError('Invalid split message window')
                 self._moderation_words = words
                 warning_enabled = data.get('harassment_warning_enabled', True)
                 if type(warning_enabled) is not bool:
@@ -748,6 +858,7 @@ class Retriever:
                     raise RuntimeError('Invalid harassment mute setting')
                 self._moderation_settings = {'sensitive_words': list(self._moderation_words),
                                              'sensitive_word_expansions': expansions,
+                                             'sensitive_split_seconds': split_seconds,
                                              'harassment_warning_enabled': warning_enabled,
                                              'impression_harassment_recall_enabled': impression_recall_enabled,
                                              'harassment_mute_enabled': mute_enabled,
@@ -833,6 +944,7 @@ class KnowledgeBot(botpy.Client):
         self.capacity = asyncio.Semaphore(4)
         self.conversations = {}
         self.learner = None
+        self._split_window = SplitWordWindow()
         self._moderation_recall_lock = asyncio.Lock()
         self._moderation_report_lock = asyncio.Lock()
         self._last_moderation_recall = 0.0
@@ -1052,11 +1164,16 @@ class KnowledgeBot(botpy.Client):
                     LOG.warning('MODERATION_SETTINGS_FAILED error=%s', type(exc).__name__)
         words = moderation_config.get('sensitive_words', [])
         expansions = moderation_config.get('sensitive_word_expansions')
-        matches = sensitive_word_matches(content, words, expansions)
+        message_id = str(getattr(message, 'id', '') or '')
+        member = str(getattr(getattr(message, 'author', None), 'member_openid', '') or '')
+        if group and message_id and self.seen.moderated(group, message_id):
+            return True
+        matches, fragments = self._split_window.check(
+            (group, member), message_id, content, words, expansions,
+            moderation_config.get('sensitive_split_seconds', SPLIT_WINDOW_SECONDS),
+            summary_timestamp(message), stop=bool(sexual_matches))
         if not matches and not sexual_matches:
             return False
-        group = str(getattr(message, 'group_openid', '') or '')
-        message_id = str(getattr(message, 'id', '') or '')
         if not group or not message_id:
             LOG.warning('MODERATION_RECALL_SKIPPED reason=missing_message_id')
             return True
@@ -1069,10 +1186,15 @@ class KnowledgeBot(botpy.Client):
         candidates = [term for term in sexual_matches
                       if normalize_moderation_text(term) not in configured]
         event_hash = hashlib.sha256((group + '\0' + message_id).encode()).hexdigest()
-        author = getattr(message, 'author', None)
-        member = str(getattr(author, 'member_openid', '') or '')
+        prior_ids = [row.mid for row in fragments if self.seen.claim('moderation:' + group + ':' + row.mid)]
+        if prior_ids:
+            self.seen.discard_fragments(group, prior_ids)
+            pieces = [row.text[-100:] for row in fragments] + [trace_content]
+            trace_content = f'【拆分命中 · {len(pieces)} 条】\n' + '\n'.join(pieces)
         trace_meta = {'kb_id': self.retriever.kb_id, 'group_id': group, 'user_id': member,
                       'message_id': message_id, 'content': trace_content[:3000]}
+        if prior_ids:
+            trace_meta['fragment_ids'] = [*prior_ids, message_id]
         # Persist the hit before attempting QQ moderation; failed recalls still count.
         self.seen.record_moderation_recall(event_hash, terms, candidates, trace_meta)
         report_task = asyncio.create_task(self._flush_moderation_reports_safely())
@@ -1111,12 +1233,13 @@ class KnowledgeBot(botpy.Client):
                     LOG.info('HARASSMENT_WARNING_SENT group=%s', group)
                 except Exception as exc:
                     LOG.warning('HARASSMENT_WARNING_FAILED error=%s', type(exc).__name__)
-        try:
-            await self.recall_group_message(group, message_id)
-        except Exception as exc:
-            LOG.warning('MODERATION_RECALL_FAILED error=%s', type(exc).__name__)
-        else:
-            LOG.info('MODERATION_RECALLED terms=%s', json.dumps(terms, ensure_ascii=False))
+        for target in [*prior_ids, message_id]:
+            try:
+                await self.recall_group_message(group, target)
+            except Exception as exc:
+                LOG.warning('MODERATION_RECALL_FAILED error=%s', type(exc).__name__)
+            else:
+                LOG.info('MODERATION_RECALLED parts=%d terms=%s', 1+len(prior_ids), json.dumps(terms, ensure_ascii=False))
         await report_task
         return True
 
@@ -1139,6 +1262,7 @@ class KnowledgeBot(botpy.Client):
     async def _moderation_report_loop(self):
         while True:
             try:
+                self._split_window.expire(SPLIT_WINDOW_SECONDS)
                 await self.flush_moderation_reports()
             except Exception as exc:
                 LOG.warning('MODERATION_REPORT_FAILED error=%s', type(exc).__name__)
@@ -1198,6 +1322,7 @@ class KnowledgeBot(botpy.Client):
         self.impressions.observe(message)
         self.seen.observe_group_message(message)
         await self.images.observe(message)
+        if self.seen.moderated(str(getattr(message, 'group_openid', '') or ''), str(getattr(message, 'id', '') or '')): return
         if self.learner: self.learner.observe(message)
         if getattr(message,'sweet_learning',{}).get('broadcast'): return
         # The platform event certifies this bot was mentioned; text may omit the tag.
@@ -1222,6 +1347,7 @@ class KnowledgeBot(botpy.Client):
             stage = 'image_history'
             await self.images.observe(message)
             stage = 'learning'
+            if self.seen.moderated(str(getattr(message, 'group_openid', '') or ''), str(getattr(message, 'id', '') or '')): return
             if self.learner: self.learner.observe(message)
             if getattr(message,'sweet_learning',{}).get('broadcast'): return
             stage = 'command_check'
