@@ -341,7 +341,7 @@ $('delete-base').onclick = () => busy($('delete-base'), async () => {
   await api('bases/' + state.editBase, 'DELETE'); $('base-dialog').close(); await refresh(); toast('知识库已删除');
 });
 function openDoc(document = {}) {
-  state.editDoc = document.id || null; $('doc-dialog-title').textContent = document.id ? '查看 / 编辑文档' : '添加文档';
+  state.editDoc = document.id || null; $('doc-dialog-title').textContent = document.id?.startsWith('qq-announcement-') ? '公告编号 '+document.id.replace('qq-announcement-','').slice(0,12) : document.id ? '查看 / 编辑文档' : '添加文档';
   $('doc-title').value = document.title || ''; $('doc-source').value = document.source || ''; $('doc-content').value = document.content || ''; $('doc-dialog').showModal();
 }
 $('create-doc').onclick = () => openDoc();

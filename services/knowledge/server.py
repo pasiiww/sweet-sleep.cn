@@ -27,6 +27,7 @@ import traces
 import qa
 import rag_rank
 import governance
+import announcements
 import learning
 import stickers
 import notifications
@@ -121,6 +122,7 @@ def initialize():
         notifications.initialize(c)
         products.initialize(c)
         governance.initialize(c)
+        announcements.initialize(c)
         maintenance.initialize(c)
         memories.initialize(c)
         impressions.initialize(c)
@@ -1174,7 +1176,10 @@ def api(method, path, data, params):
         if segments == ['learning', 'events'] and method == 'POST':
             kb_id = string(data, 'kb_id', 80, True)
             base(c, kb_id)
-            try: return learning.ingest(c, kb_id, traces.redact(data,[ADMIN_TOKEN,READ_TOKEN,LEARN_TOKEN,answer_config(c)['api_key'],config(c)['api_key']]))
+            event=traces.redact(data,[ADMIN_TOKEN,READ_TOKEN,LEARN_TOKEN,answer_config(c)['api_key'],config(c)['api_key']])
+            if event.get('broadcast'):
+                return announcements.ingest(sys.modules[__name__],c,kb_id,event,learning.config(c,kb_id))
+            try: return learning.ingest(c, kb_id, event)
             except ValueError as exc: fail(400, str(exc))
         if len(segments) == 3 and segments[0] == 'bases' and segments[2] == 'learning':
             kb_id = base(c, segments[1])['id']

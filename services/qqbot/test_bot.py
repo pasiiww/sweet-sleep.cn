@@ -117,6 +117,14 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('来源：演示', kwargs['content'])
         self.assertEqual(kwargs['msg_seq'], 1)
 
+    async def test_private_announcement_update_keeps_line_breaks(self):
+        self.retriever.sync_announcement=AsyncMock(return_value={'ok':True,'answer':'已更新'})
+        msg=self.message('/公告更新 abcdef123456 临战爱丽丝工期\n预计三个月')
+        msg.author=SimpleNamespace(user_openid='authorized-user')
+        await self.bot.answer(msg,'c2c')
+        self.retriever.sync_announcement.assert_awaited_once_with('临战爱丽丝工期\n预计三个月','authorized-user','m1','abcdef123456')
+        self.retriever.search.assert_not_awaited()
+
     async def test_group_mention_and_dedup(self):
         message = self.message('<@!1905586446> /search 机器人')
         await asyncio.gather(self.bot.on_group_at_message_create(message), self.bot.on_group_at_message_create(message))

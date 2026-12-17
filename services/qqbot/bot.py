@@ -788,7 +788,7 @@ class Retriever:
                 if response.status!=200:raise RuntimeError('Maintenance HTTP '+str(response.status))
                 return await response.json()
 
-    async def sync_announcement(self, content, user_id, message_id):
+    async def sync_announcement(self, content, user_id, message_id, target=''):
         token = os.environ.get('KB_LEARN_TOKEN', '')
         if not token:
             return {'answer': '公告同步通道尚未配置，请联系管理员。', 'ok': False}
@@ -798,7 +798,7 @@ class Retriever:
             async with session.post(self.api_root + '/private-announcement',
                 headers={'Authorization': 'Bearer ' + token},
                 json={'kb_id': self.kb_id, 'content': content, 'user_id': user_id,
-                      'message_id': message_id}) as response:
+                      'message_id': message_id, 'target':target}) as response:
                 if response.status != 200:
                     raise RuntimeError('Announcement sync HTTP ' + str(response.status))
                 result = await response.json()
@@ -1185,6 +1185,10 @@ class KnowledgeBot(botpy.Client):
             LOG.error('C2C_EVENT_FAILED stage=%s error=%s', stage, type(exc).__name__)
             raise
 
+    async def on_group_announcement(self,message):
+        if self.learner and not compat.is_bot(message):
+            self.learner.observe(message)
+
     async def on_group_at_message_create(self, message):
         LOG.info('GROUP_RECEIVED event=at group=%s bot=%s mentioned=True',
                  getattr(message, 'group_openid', ''), compat.is_bot(message))
@@ -1195,6 +1199,7 @@ class KnowledgeBot(botpy.Client):
         self.seen.observe_group_message(message)
         await self.images.observe(message)
         if self.learner: self.learner.observe(message)
+        if getattr(message,'sweet_learning',{}).get('broadcast'): return
         # The platform event certifies this bot was mentioned; text may omit the tag.
         await self.answer(message, 'group', mentioned=True)
 
@@ -1218,6 +1223,7 @@ class KnowledgeBot(botpy.Client):
             await self.images.observe(message)
             stage = 'learning'
             if self.learner: self.learner.observe(message)
+            if getattr(message,'sweet_learning',{}).get('broadcast'): return
             stage = 'command_check'
             if getattr(message, 'sweet_mentioned', False) or is_group_command(message.content):
                 stage = 'answer'
@@ -1492,11 +1498,17 @@ class KnowledgeBot(botpy.Client):
             elif not query or route_query.lower() in ('帮助', '/帮助', '/help', 'help', '/start'):
                 reply = HELP
 
-                if kind=='c2c':reply+='\n\n私聊维护：\n/公告 公告内容（同步群公告）\n/modify 知识库 修改要求\n/modify qa 修改要求\n/add 商品库 商品信息\n/退出 结束维护（仅授权账号可写入）'
-            elif kind == 'c2c' and re.match(r'^/公告(?:\s|$)', route_query):
-                content = re.sub(r'^/公告(?:\s+|$)', '', route_query, count=1, flags=re.S).strip()
-
-                if not content:
+                if kind=='c2c':reply+='\n\n私聊维护：\n/公告 公告内容（新增文档）\n/公告更新 编号 完整新正文\n/modify 知识库 修改要求\n/modify qa 修改要求\n/add 商品库 商品信息\n/退出 结束维护（仅授权账号可写入）'
+            elif kind == 'c2c' and re.match(r'^/公告(?:更新)?(?:\s|$)', route_query):
+                update=route_query.startswith('/公告更新')
+                content = re.sub(r'^/公告(?:更新)?(?:\s+|$)', '', route_query, count=1, flags=re.S).strip()
+                target=''
+                if update:
+                    parts=content.split(None,1)
+                    target,content=parts if len(parts)==2 else ('','')
+                if update and not re.fullmatch(r'(?:qq-announcement-)?[a-f0-9]{8,32}',target):
+                    reply='请发送 /公告更新 公告编号 完整新正文，编号可从文档编辑窗口查看。'
+                elif not content:
                     reply = '请在 /公告 后附上完整公告内容，例如：/公告 预约和发货说明……'
                 elif len(content) > 5000:
                     reply = '公告内容请控制在 5000 字以内。'
@@ -1507,9 +1519,12 @@ class KnowledgeBot(botpy.Client):
                     if not user_id:
                         reply = '没有读取到你的私聊 OpenID，公告没有写入。'
                     else:
-                        result = await self.retriever.sync_announcement(content, user_id, message.id)
+                        if update:
+                            result = await self.retriever.sync_announcement(content,user_id,message.id,target)
+                        else:
+                            result = await self.retriever.sync_announcement(content,user_id,message.id)
                         reply = plain(result.get('answer', '公告同步失败，请稍后重试。'))[:1700]
-            elif re.match(r'^/公告(?:\s|$)', route_query):
+            elif re.match(r'^/公告(?:更新)?(?:\s|$)', route_query):
                 reply = '公告同步请私聊机器人发送 /公告 公告内容；只有已授权 OpenID 可以写入知识库。'
             elif kind=='c2c' and (re.match(r'^/(?:modify|add)(?:\s|$)',route_query,re.I) or route_query in ('/退出','/cancel') or self.seen.maintenance_active(session)):
 
@@ -1623,7 +1638,7 @@ class KnowledgeBot(botpy.Client):
 
                 fallback_reply = ('创作服务暂时不可用，请稍后重新发送指令。'
                                   if creative else '公告同步暂时不可用，请稍后重新发送 /公告 指令。'
-                                  if kind == 'c2c' and re.match(r'^/公告(?:\s|$)', route_query)
+                                  if kind == 'c2c' and re.match(r'^/公告(?:更新)?(?:\s|$)', route_query)
 
                                   else '检索服务暂时不可用，请稍后重新发送问题。')
                 fallback_result = await message.reply(content=fallback_reply, msg_type=0, msg_seq=1)

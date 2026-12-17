@@ -5,6 +5,7 @@ import re
 import time
 import answers
 import products
+import announcements
 import traces
 
 HELP = '''私聊维护指令：
@@ -98,6 +99,7 @@ def sync_announcement(app,data):
     kb_id=app.string(data,'kb_id',80,True)
     message_id=app.string(data,'message_id',200,True)
     content=app.string(data,'content',5000,True)
+    target=app.string(data,'target',64)
     request_id=hashlib.sha256((kb_id+'\0'+user+'\0'+message_id).encode()).hexdigest()
 
     # Message-scoped IDs make distinct announcements append as separate documents while
@@ -112,6 +114,11 @@ def sync_announcement(app,data):
         prior=c.execute('SELECT result FROM announcement_sync_requests WHERE id=?',(request_id,)).fetchone()
         if prior:return json.loads(prior['result'])
 
+        previous=announcements.resolve(c,kb_id,target) if target else None
+        if target and not previous:
+            return {'ok':False,'answer':'未找到唯一的公告，请核对文档编号。'}
+        if previous:
+            doc_id=previous['id']
         cfg=app.answer_config(c)
 
     title,search_terms,rewritten=announcement_metadata(cfg,content)
@@ -122,10 +129,13 @@ def sync_announcement(app,data):
         kb=app.base(c,kb_id)
         prior=c.execute('SELECT result FROM announcement_sync_requests WHERE id=?',(request_id,)).fetchone()
         if prior:return json.loads(prior['result'])
-        existing=c.execute('SELECT kb_id FROM documents WHERE id=?',(doc_id,)).fetchone()
+        existing=c.execute('SELECT * FROM documents WHERE id=?',(doc_id,)).fetchone()
+        if previous and (not existing or dict(existing)!=dict(previous)):
+            return {'ok':False,'answer':'处理期间公告已变更，请核对最新正文再更新。'}
         if existing and existing['kb_id']!=kb_id:app.fail(409,'公告文档编号冲突，请联系管理员')
-        app.save_document(c,kb,{'title':title,'content':content,'source':'QQ群公告（管理员私聊同步）'},doc_id)
-        result={'ok':True,'answer':'群公告已新增为独立条目：'+title,'id':doc_id,'title':title,
+        announcements.save(app,c,kb,doc_id,title,content,'QQ群公告（管理员私聊同步）',app.now())
+        action='已更新，旧版已保留' if previous else '已新增'
+        result={'ok':True,'answer':f'群公告{action}：{title}\n编号 {doc_id.removeprefix("qq-announcement-")[:12]}','id':doc_id,'title':title,
                 'title_source':'model' if rewritten else 'fallback','search_terms':search_terms}
 
         c.execute('INSERT INTO announcement_sync_requests VALUES(?,?,?)',

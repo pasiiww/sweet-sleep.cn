@@ -28,6 +28,37 @@ class LearningBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(msg.author.member_openid,'owner001');self.assertFalse(msg.sweet_mentioned)
         self.assertEqual(compat.sender_name(msg), '这是超过十二字的群友昵称')
         await self.bot.on_group_message_create(msg);self.retriever.search.assert_not_awaited()
+    async def test_structured_announcement_revisions_in_outbox(self):
+        events=[]
+        state=ConnectionState(lambda e,m:events.append((e,m)),None)
+        state.robot=SimpleNamespace(id='own_bot')
+        self.bot.learner=Learner(self.seen.conn,'http://unused','token','kb')
+        for action,content in [('create','原文'),('update','修订'),('update','修订')]:
+            state.parsers['group_announcement_'+action]({'d':{'id':'same','content':content,
+                'author':{'member_openid':'owner001','member_role':'owner'},'group_openid':'group001'}})
+            await self.bot.on_group_announcement(events[-1][1])
+        self.assertEqual(events[0][0],'group_announcement')
+        self.assertEqual(self.seen.conn.execute('SELECT count(*) FROM learning_outbox').fetchone()[0],2)
+        self.retriever.search.assert_not_awaited()
+
+    async def test_broadcast_capture_before_mention_stripping(self):
+        self.bot.learner=Learner(self.seen.conn,'http://unused','token','kb')
+        for n,extra in enumerate([{'mention_everyone':True},{'content':'<qqbot-at-everyone /> 春季安排'},
+                                  {'content':'@全体成员 春季安排'},{'content':'【群公告更新】春季安排'},
+                                  {'announcement':{'id':'original','content':'新正文'}}]):
+            data={'id':'b'+str(n),'content':'春季安排','author':{'member_openid':'owner001','member_role':'owner'},
+                  'group_openid':'group001',**extra}
+            msg=compat.FullGroupMessage(None,'event',data,'own_bot')
+            await self.bot.on_group_message_create(msg)
+            await self.bot.on_group_at_message_create(msg)
+        rows=[json.loads(r[0]) for r in self.seen.conn.execute('SELECT payload FROM learning_outbox ORDER BY id')]
+        self.assertEqual([r['broadcast'] for r in rows],['everyone']*3+['announcement']*2)
+        self.assertEqual(rows[-1]['content'],'新正文')
+        self.assertEqual(rows[-1]['announcement_id'],'original')
+        self.retriever.search.assert_not_awaited()
+        self.assertFalse(compat.broadcast_metadata({'content':'我看看群公告','mention_everyone':'false'}))
+        self.assertFalse(compat.broadcast_metadata({'content':'好的','msg_elements':[{'content':'@全体成员'}]}))
+
     async def test_mentioned_full_event_and_at_event_dedup(self):
         msg=self.message();msg.sweet_mentioned=True
         await self.bot.on_group_message_create(msg);await self.bot.on_group_at_message_create(msg)

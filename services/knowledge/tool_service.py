@@ -14,6 +14,7 @@ from urllib import request as urlrequest, error as urlerror
 
 import ba_wiki
 import entities
+import production
 import memories
 import execution_budget
 
@@ -44,6 +45,14 @@ def search_knowledge(app, kb_id, query, *, original_query='', top_k=5, catalog=N
                               exclude_ids=exclude_ids)
     execution_budget.check()
     rows = result['results']
+    if production.QUESTION.search(original_query or query):
+        with app.db() as conn:
+            estimate=production.timeline(conn,kb_id,original_query or query,catalog)
+        if estimate and estimate['chunk_id'] not in (exclude_ids or ()):
+            rows=[estimate]+rows[:top_k-1]
+            for n,row in enumerate(rows,1):
+                row['citation']=n
+            result['results']=rows
     context = '\n\n'.join(f'[{row["citation"]}] {row["title"]} (document={row["document_id"]}, chunk={row["chunk_id"]})\n{row["content"]}'
                           for row in rows)
     return {**result, 'query': catalog.normalize(query), 'kb_id': kb_id, 'mode': 'keyword',

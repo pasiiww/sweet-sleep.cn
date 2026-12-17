@@ -174,6 +174,35 @@ def sender_name(message):
     return clean_display_name(value)
 
 
+ALL_TAG = re.compile(r'<qqbot-at-(?:everyone|all)\b[^>]{0,100}/?>|<@!?(?:everyone|all)>|'
+                     r'<qqbot-at-user\s+id="(?:all|everyone)"\s*/>', re.I)
+NOTICE_PREFIX = re.compile(r'^\s*(?:【(?:群公告|公告|更新公告|公告更新|群公告更新)】|'
+                           r'\[(?:群公告|公告|更新公告|公告更新|群公告更新)\]|'
+                           r'(?:群公告|更新公告|公告更新|群公告更新)\s*(?:[：:]|\n))')
+
+
+def broadcast_metadata(data):
+    """Only inspect this event; never promote the quoted sender's broadcast."""
+    content = data.get('content') or ''
+    if not isinstance(content,str):
+        return {}
+    native = data.get('announcement')
+    notice_id = data.get('announcement_id') or (native.get('id') if isinstance(native,dict) else '')
+    mentions = data.get('mentions')
+    everyone = (str(data.get('mention_everyone','')).lower() in ('1','true')
+                or data.get('at_all') is True or ALL_TAG.search(content)
+                or re.search(r'[@＠](?:全体成员|全体|全员|everyone\b|all\b)',content,re.I)
+                or isinstance(mentions,list) and any(isinstance(m,dict) and
+                    (m.get('is_all') is True or m.get('id') in ('all','everyone')) for m in mentions))
+    marked = NOTICE_PREFIX.match(content)
+    if not (everyone or notice_id or marked or data.get('is_announcement') is True):
+        return {}
+    result={'broadcast':'announcement' if notice_id or marked or data.get('is_announcement') is True else 'everyone'}
+    if isinstance(notice_id,(str,int)) and notice_id and len(str(notice_id))<=200:
+        result['announcement_id']=str(notice_id)
+    return result
+
+
 def reference_metadata(data, own_ids=()):
     scene=data.get('message_scene') or {}
     ext=scene.get('ext',[]) if isinstance(scene,dict) else []
@@ -212,6 +241,9 @@ class FullGroupMessage(GroupMessage):
                  'sweet_you_mention_ids','sweet_bot_mention_ids')
 
     def __init__(self, api, event_id, data, robot_id):
+        announcement=data.get('announcement')
+        if isinstance(announcement,dict) and isinstance(announcement.get('content'),str) and announcement['content'].strip():
+            data={**data,'content':announcement['content'],'is_announcement':True}
         super().__init__(api, event_id, data)
         own_ids = {str(v) for v in (robot_id, os.environ.get('QQ_APP_ID')) if v}
         mentions = data.get('mentions') or []
@@ -262,6 +294,7 @@ class FullGroupMessage(GroupMessage):
                 for key in ('username', 'nickname', 'nick', 'display_name'))))
         self.sweet_sender_name=str((data.get('author') or {}).get('username') or (data.get('author') or {}).get('nickname') or '')[:100]
         self.sweet_learning=reference_metadata(data,own_ids)
+        self.sweet_learning.update(broadcast_metadata(data))
         if self.sweet_learning['is_reply'] and not self.sweet_learning['reference']['msg_idx']:
             elements=data.get('msg_elements') or []
             if isinstance(elements,list) and elements and isinstance(elements[0],dict):
@@ -296,6 +329,28 @@ def parse_at_group(self,payload):
         if len(bot_tags) == 1:
             message.sweet_you_mention_ids.update(bot_tags)
     self._dispatch('group_at_message_create',message)
+
+
+def parse_group_announcement(self,payload):
+    """Adapt a structured notice only if the gateway supplies author and group."""
+    data=payload.get('d')
+    if not isinstance(data,dict) or not data.get('group_openid'):
+        return
+    author=data.get('author')
+    if not isinstance(author,dict) or not author.get('member_openid'):
+        return
+    native=data.get('announcement') or {}
+    if not isinstance(native,dict):
+        return
+    notice_id=data.get('announcement_id') or native.get('id') or data.get('id')
+    body=native.get('content') or data.get('content')
+    if not notice_id or not isinstance(body,str) or not body.strip():
+        return
+    event={**data,'content':body,'announcement_id':str(notice_id),
+           'id':str(payload.get('id') or data.get('id') or notice_id),
+           'timestamp':data.get('updated_at') or data.get('timestamp')}
+    msg=FullGroupMessage(self.api,payload.get('id'),event,getattr(self.robot,'id',None))
+    self._dispatch('group_announcement',msg)
 
 
 def parse_group_member_add(self,payload):
@@ -346,3 +401,5 @@ def install():
     ConnectionState.parse_group_message_create = parse_full_group
     ConnectionState.parse_group_at_message_create = parse_at_group
     ConnectionState.parse_group_member_add = parse_group_member_add
+    ConnectionState.parse_group_announcement_create = parse_group_announcement
+    ConnectionState.parse_group_announcement_update = parse_group_announcement

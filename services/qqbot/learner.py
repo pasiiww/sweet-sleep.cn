@@ -1,5 +1,6 @@
 """Durable event outbox; never replies to group messages."""
 import asyncio
+import hashlib
 from datetime import datetime
 import json
 import logging
@@ -31,22 +32,33 @@ class Learner:
             row = self.conn.execute('SELECT first_name FROM group_member_names WHERE group_id=? AND member_id=?',
                                     (group, member_id)).fetchone()
             return row[0] if row else ''
+        meta = dict(getattr(message,'sweet_learning',{}) or {})
+        if not meta.get('broadcast'):
+            meta.update(compat.broadcast_metadata({'content':raw_content}))
+        broadcast=bool(meta.get('broadcast'))
+        if broadcast:
+            raw_content=compat.ALL_TAG.sub('@全体成员',raw_content)
         rendered_content = compat.render_mention_tags(raw_content, message, first_name)
         content = compat.strip_mention_tags(rendered_content).strip()
-        if len(content)>2000: return
+        if len(content)>(10000 if broadcast else 2000):
+            if broadcast: LOG.warning('BROADCAST_SKIPPED reason=too_long')
+            return
         if not group or not member or not mid or not isinstance(content,str) or not content.strip(): return
         at = getattr(message,'timestamp',None)
         try: at = datetime.fromisoformat(str(at).replace('Z','+00:00')).timestamp() if at else time.time()
         except (ValueError,TypeError): return
         payload={'kb_id':self.kb_id,'group_id':group,'member_id':member,'message_id':mid,
-                 'content':content[:2000],'raw_content':rendered_content[:4000],
-                 'at':at, **getattr(message,'sweet_learning',{}),
+                 'content':content,'raw_content':rendered_content[:4000],
+                 'at':at, **meta,
                  'member_name':compat.sender_name(message)}
         with self.conn:
             self.conn.execute('DELETE FROM learning_outbox WHERE created<?',(time.time()-1800,))
             if self.conn.execute('SELECT count(*) FROM learning_outbox').fetchone()[0]>=1000:
                 LOG.warning('LEARNING_OUTBOX_FULL');return
-            self.conn.execute('INSERT OR IGNORE INTO learning_outbox VALUES(?,?,?)',(group+':'+mid,json.dumps(payload),time.time()))
+            key=group+':'+mid
+            if meta.get('announcement_id'):
+                key+=':'+hashlib.sha256(content.encode()).hexdigest()
+            self.conn.execute('INSERT OR IGNORE INTO learning_outbox VALUES(?,?,?)',(key,json.dumps(payload),time.time()))
 
     def start(self):
         if self.task is None or self.task.done(): self.task=asyncio.create_task(self.run())
@@ -62,6 +74,9 @@ class Learner:
                     LOG.warning('LEARNING_EVENT_REJECTED status=%s',response.status)
                     return True
                 if response.status!=200: raise RuntimeError('Learning HTTP '+str(response.status))
+                if json.loads(row[1]).get('broadcast'):
+                    result=await response.json()
+                    LOG.info('BROADCAST_SYNC accepted=%s reason=%s',result.get('accepted'),result.get('reason'))
         with self.conn:self.conn.execute('DELETE FROM learning_outbox WHERE id=?',(row[0],))
         return True
 
