@@ -34,6 +34,40 @@ class AgentServiceTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_recall_guard_blocks_reposts_without_changing_unrelated_answers(self):
+        event = '10:01:01 敏感词检测，部分撤回（成功1/2条）'
+        receipts = [event+'，相关片段：测试广告 私信领取礼品']
+        for text in ('内容是测试广告 私信领取礼品','原话是私信，领取礼品','这条出现了广告'):
+            res=agent_service.recall_safe_answer(text,receipts,['广告'])
+            self.assertIn(event,res)
+            self.assertNotIn('广告',res)
+            self.assertNotIn('领取礼品',res)
+        self.assertEqual(agent_service.recall_safe_answer('我戴着礼帽',receipts,['广告']),'我戴着礼帽')
+
+    def test_bot_reminder_and_recall_context(self):
+        req={'kb_id':self.kb,'origin':'qq_group','group_id':'g','user_id':'u','message_id':'repeat',
+             'query':'每天提醒大家打卡','recent_recalls':['敏感词检测，撤回成功（成功1/1条）']}
+        def create(cfg, tools, messages, prompt, limit):
+            self.assertIn('银白色头发',prompt)
+            self.assertIn('recent_recalls',prompt)
+            self.assertEqual(json.loads(messages[-1]['content'])['recent_recalls'],req['recent_recalls'])
+            ddl=next(t for t in tools if t.name=='manage_deadline')
+            result=json.loads(ddl.invoke({'action':'add','title':'打卡','owner':'bot',
+                                         'rule_json':'{"weekdays":[0,1,2,3,4,5,6],"time":"09:00"}'}))
+            self.assertTrue(result['ok'])
+            return {'messages':[AIMessage(content='已创建')]}
+        with patch.object(agent_service,'run',side_effect=create):
+            result=app.api('POST','/knowledge/api/agent/answer',req,{})
+        self.assertIn('每天 09:00',result['answer'])
+        self.assertNotIn('私聊',result['answer'])
+        with patch.object(agent_service,'run',return_value={'messages':[AIMessage(content='你好')]}) as runner:
+            app.api('POST','/knowledge/api/agent/answer',req|{'origin':'qq_private','group_id':'','message_id':'p1'}, {})
+            context=json.loads(runner.call_args.args[2][-1]['content'])
+            self.assertNotIn('recent_recalls',context)
+            self.assertFalse(context['current_user_deadlines'])
+        listing=app.api('GET','/knowledge/api/reminders',{}, {'kb_id':[self.kb]})
+        self.assertEqual(listing['items'][0]['title'],'打卡')
+
     def test_deadline_create_receipt_and_owner_context(self):
         request = {'kb_id': self.kb, 'origin': 'qq_group', 'group_id': 'g', 'user_id': 'creator',
                    'message_id': 'ddl-message', 'query': '让小明负责提交申请',

@@ -344,3 +344,8 @@ Owner 通知接收人与私聊维护权限均支持最多20个私聊 OpenID，�
 - 仅使用可定位到同一商品、团次、渠道及条件的已发布问答或公告，排除归档、拒绝、待审、已替换版本。时间线只截取结构化节点，不回传过期公告原文。新企划的具名进度可按款式精确匹配。标题不清或多商品混杂时，应拆成独立公告或在商品档案补充范围。
 - 群广播通过 /learning/events 的 broadcast 字段分流到 announcements.py，在一次事务中存文档、更新全文索引、登记去重键，不进入普通群聊学习批次。文档修改沿用版本历史。群主与已绑定的学习管理员可发布，其他平台管理员的广播存为归档文档，普通成员不具备写入权限。群广播受持续学习开关约束。
 - 私聊 /private-announcement 可传 target 指定本库公告的完整编号或唯一的 8–32 位十六进制前缀。消息重试使用原回执，更新时再次校验授权及文档是否变动。更新遵守既有归档状态和手动截止时间。
+## DDL 与提醒
+
+管理页使用管理员专属的 GET /knowledge/api/reminders?kb_id=… 和 POST /knowledge/api/reminders，领取与回执仍使用 /knowledge/api/ddl-delivery。前端需部署 reminders.js 和相应的 index.html、app.js、style.css。初始化为 ddl_items 增加 content、recurring 两列，原有事项继续用原来的负责人及规则。空 owner 表示机器人在原会话投递。无截止日期的周期提醒将 due 用作下一次触发时间，实际投递时间为 ddl_reminders.at。单次定时用 times 仅包含截止时刻的规则。部署时先备份数据库与服务文件，知识库、机器人两端一起更新。
+
+机器人对自己执行过的撤回只接收当前群的短期上下文，使用 recent_recalls 字段。回答追问时概述原因与成功数量，程序检查原句重复和敏感词，必要时退回到仅包含操作结果的提示。形象设定由 answers.PERSONA_PROMPT 统一提供。

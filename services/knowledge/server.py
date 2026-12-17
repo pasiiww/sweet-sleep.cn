@@ -1047,6 +1047,17 @@ def api(method, path, data, params):
         fail(405, '不支持此操作')
     if segments == ['agent', 'answer'] and method == 'POST':
         return respond(data, lambda request, details: agent_service.answer(sys.modules[__name__], request, details))
+    if segments == ['reminders'] and method in ('GET', 'POST'):
+        import deadlines
+        kb = params.get('kb_id',[''])[0] if method=='GET' else string(data,'kb_id',80,True)
+        with execution_budget.locked(WRITE_LOCK), db() as c:
+            base(c, kb)
+            if method == 'GET':
+                return deadlines.dashboard(c,kb)
+            result = deadlines.admin_action(c,kb,data)
+            if 'error' in result:
+                fail(400,result['error'])
+            return result
     if segments == ['ddl-delivery'] and method == 'POST':
         import deadlines
         kb = string(data, 'kb_id', 80, True)
@@ -1474,6 +1485,7 @@ class Handler(BaseHTTPRequestHandler):
             if not parsed.path.startswith('/knowledge/api/'):
                 assets = {'/knowledge/': ('index.html', 'text/html'), '/knowledge/index.html': ('index.html', 'text/html'),
                           '/knowledge/app.js': ('app.js', 'text/javascript'),
+                          '/knowledge/reminders.js': ('reminders.js','text/javascript'),
                           '/knowledge/governance.js': ('governance.js','text/javascript'), '/knowledge/style.css': ('style.css', 'text/css')}
                 if parsed.path not in assets or self.command not in ('GET', 'HEAD'):
                     fail(404, '页面不存在')

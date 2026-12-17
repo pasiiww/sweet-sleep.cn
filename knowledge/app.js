@@ -243,6 +243,7 @@ $('group-memory-clear').onclick = () => busy($('group-memory-clear'), async () =
 });
 function logout() {
   governanceView.clear();
+  reminderView.clear();
   $('sticker-add').reset();
   previewTurns.clear();
   state.token = ''; state.bases = []; state.selected = ''; state.context = '';
@@ -261,6 +262,7 @@ $('login-form').addEventListener('submit', async event => {
 $('logout').onclick = logout;
 const views = { stickers:['表情包库','给客服回复，添一点可爱的表情。'], learning:['持续学习','将管理员确认的信息，沉淀为可持续更新的知识。'], qa: ['QA 知识库', '整理常见问题，让每次回答都有合适的参考。'], traces: ['对话 Trace', '从问题到回复，查看每次检索与模型调用的过程。'], 'group-memories':['群聊记忆','按群查看和维护共享长期记忆，群内个人记忆也在这里管理。'], aliases: ['实体别名', '统一名称，让不同称呼都能找到同一份知识。'], documents: ['知识库', '把分散的信息，变成有据可依的回答。'], retrieve: ['召回测试', '在连接大模型之前，先看看知识是否被准确找到。'], integration: ['API 接入', '把你的知识，接入任意大模型工作流。'], settings: ['模型设置', '为你的知识库，连接语义理解能力。'], moderation: ['敏感词', '用清晰的规则拦截群聊中的敏感内容。'], drinks:['饮品推荐','维护群友“/今天喝什么”时会推荐的饮品清单。'] };
 document.querySelectorAll('[data-view]').forEach(button => button.onclick = () => {
+  views.reminders=['DDL 与提醒','管理机器人和成员的提醒，所有时间均为北京时间。'];
   views.govern=['商品档案与审核','核对商品事实、处理冲突和过期提醒。'];
   views.products=['社团制品','按系列与角色维护多类型制品、参考价格和平台链接。'];
   const view = button.dataset.view;
@@ -269,6 +271,7 @@ document.querySelectorAll('[data-view]').forEach(button => button.onclick = () =
   $('page-title').textContent = $('breadcrumb').textContent = views[view][0]; $('page-subtitle').textContent = views[view][1];
   $('create-base').hidden = view !== 'documents';
   if (view === 'stickers') loadStickers().catch(error=>toast(error.message));
+  if (view === 'reminders') reminderView.open();
   if (view === 'govern') governanceView.open();
   if (view === 'products') {
     $('product-base').innerHTML=state.bases.map(b=>`<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('');

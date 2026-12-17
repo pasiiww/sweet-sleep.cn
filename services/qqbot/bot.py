@@ -36,7 +36,7 @@ CREATIVE_COMMANDS = {'/对联': 'couplet', '/俳句': 'haiku'}
 GROUP_COMMANDS = ('/old', '/总结', '/新对话', '/清空上下文', DRINK_COMMAND,
                   *MEMORY_COMMANDS, *CREATIVE_COMMANDS)
 WELCOME_MESSAGE = '欢迎加入午觉糖水铺～我是小铺的社团娘兼客服机器人，主要陪大家聊《蔚蓝档案》同人周边。\n群规与制品相关请先阅读群公告哦～\n棉花娃娃征集请看群公告～\nkei娃开放全款预约中～\n商品、订单或其他问题都可以直接 @ 我提问哦，我会尽力帮忙！'
-HELP = '群内发送 /总结：总结上次成功总结后、最近10小时、最多400条和15000字以内的聊天。\n群聊或私聊输入 /今天喝什么：结合杭州天气给出两款饮品候选。\n发送 /对联 +上联：请我创作下联；发送 /俳句 +一句话：请我写一首中文俳句。引用消息时优先使用引用内容。\n群内引用图片发送 /old，可查询本群记录次数、首次发送者和时间。\n长期记忆：群内共享、私聊按用户独立；发送 /记忆 查看，/清除记忆 删除，/关闭记忆 暂停，/开启记忆 恢复。\n我是午觉糖水铺的社团娘兼客服机器人，主要陪大家聊《蔚蓝档案》同人周边；有问题在群里直接 @ 我提问哦～\n直接发送问题，或输入：/检索 你的问题\n我会根据知识库资料回答，资料不足时请群主或管理员确认。模型不可用时返回最相关文档。\n群聊回答默认参考本群最近10条发言；同一私聊保留最近30分钟的问答，可发送 /新对话 清空。\n每天每人最多10条对话；俳句和对联合计3次创作额度，群聊和私聊共用，北京时间零点恢复。\n管理员可在群内发送 /身份，获取后台人工接管配置需要的 OpenID。'
+HELP = 'DDL 和定时提醒：在群里 @ 我或私聊说“周五下午六点前提醒我交稿”“每天九点在群里提醒大家打卡”。可以查询、修改、暂停或取消。\n群内发送 /总结：总结上次成功总结后、最近10小时、最多400条和15000字以内的聊天。\n群聊或私聊输入 /今天喝什么：结合杭州天气给出两款饮品候选。\n发送 /对联 +上联：请我创作下联；发送 /俳句 +一句话：请我写一首中文俳句。引用消息时优先使用引用内容。\n群内引用图片发送 /old，可查询本群记录次数、首次发送者和时间。\n长期记忆：群内共享、私聊按用户独立；发送 /记忆 查看，/清除记忆 删除，/关闭记忆 暂停，/开启记忆 恢复。\n我是午觉糖水铺的社团娘兼客服机器人，主要陪大家聊《蔚蓝档案》同人周边；有问题在群里直接 @ 我提问哦～\n直接发送问题，或输入：/检索 你的问题\n我会根据知识库资料回答，资料不足时请群主或管理员确认。模型不可用时返回最相关文档。\n群聊回答默认参考本群最近10条发言；同一私聊保留最近30分钟的问答，可发送 /新对话 清空。\n每天每人最多10条对话；俳句和对联合计3次创作额度，群聊和私聊共用，北京时间零点恢复。\n管理员可在群内发送 /身份，获取后台人工接管配置需要的 OpenID。'
 SEXUAL_HARASSMENT_TERMS = (
     '🐍米青', '中出', '射你', '操你', '干你', '草你', '肏你', '强奸你',
     '上你', '日你', '睡你', '插你', '摸你胸', '摸你下面', '舔你', '和你做爱',
@@ -940,7 +940,8 @@ class KnowledgeBot(botpy.Client):
         self.retriever, self.seen = retriever, seen
         self.images = ImageHistory(seen.conn)
         self.summaries = GroupSummary(seen.conn)
-        self.impressions = GroupImpressions(seen.conn, retriever, self.recall_group_message)
+        self._recent_recalls = OrderedDict()
+        self.impressions = GroupImpressions(seen.conn, retriever, self._review_recall)
         self.capacity = asyncio.Semaphore(4)
         self.conversations = {}
         self.learner = None
@@ -970,13 +971,22 @@ class KnowledgeBot(botpy.Client):
     @staticmethod
     def _ddl_text(item, group_mention=False):
         due = datetime.fromtimestamp(item['due'], BEIJING_TIMEZONE).strftime('%Y-%m-%d %H:%M')
+        if item.get('recurring') and item.get('event') == 'created':
+            return (f"周期提醒已创建\n内容：{plain(item['title'])}\n负责人：{plain(item['owner_name'])}"
+                    f"\n提醒周期：{plain(item['reminder_rule'])}\n下次提醒：{due}（北京时间）")
         if item.get('event') == 'created':
             result = (f"DDL 创建成功\n内容：{plain(item['title'])}\n截止时间：{due}（北京时间）"
                       f"\n负责人：{plain(item.get('owner_name') or '你')}\n提醒周期：{plain(item.get('reminder_rule', ''))}")
             if item.get('next_reminder'):
                 result += '\n下一次提醒：' + datetime.fromtimestamp(item['next_reminder'], BEIJING_TIMEZONE).strftime('%Y-%m-%d %H:%M')
         else:
-            result = f"DDL 提醒：{plain(item['title'])}\n截止时间：{due}（北京时间）"
+            body = plain(item.get('content') or item['title'])
+            if item.get('recurring'):
+                result = body if item.get('content') else '定时提醒：' + body
+            elif item.get('bot') and item.get('content') and item['at'] >= item['due']:
+                result = body
+            else:
+                result = f"DDL 提醒：{body}\n截止时间：{due}（北京时间）"
         owner = item.get('owner', '')
         if group_mention and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', owner):
             result += f'\n<qqbot-at-user id="{owner}" />'
@@ -984,7 +994,8 @@ class KnowledgeBot(botpy.Client):
 
     @staticmethod
     def _ddl_is_group_delivery(item):
-        return item['kind'] == 'qq_group' and item.get('event', 'reminder') == 'reminder' and item['at'] >= item['due']
+        return item['kind'] == 'qq_group' and item.get('event', 'reminder') == 'reminder' and (
+            item.get('bot') or (not item.get('recurring') and item['at'] >= item['due']))
 
     async def _ddl_loop(self):
         while True:
@@ -995,7 +1006,9 @@ class KnowledgeBot(botpy.Client):
                     try:
                         group_delivery = self._ddl_is_group_delivery(item)
                         content = self._ddl_text(item, group_mention=group_delivery)
-                        if group_delivery:
+                        if group_delivery and item.get('bot'):
+                            result = await self.api.post_group_message(group_openid=item['scope'], msg_type=0, content=content)
+                        elif group_delivery:
                             result = await self.api.post_group_message(group_openid=item['scope'], msg_type=2, markdown={'content': content})
                         else:
                             target = item['scope'] if item['kind'] == 'qq_private' else item['creator'] if item.get('event') == 'created' else item['owner']
@@ -1004,6 +1017,9 @@ class KnowledgeBot(botpy.Client):
                     except Exception as exc:
                         LOG.warning('DDL_PROACTIVE_FAILED error=%s', type(exc).__name__)
                     await self.retriever.ddl_delivery('ack', lease=claim['lease'], sent=sent)
+                if claim.get('items'):
+                    await asyncio.sleep(1)
+                    continue
             except Exception as exc:
                 LOG.warning('DDL_WORKER_FAILED error=%s', type(exc).__name__)
             await asyncio.sleep(15)
@@ -1021,7 +1037,7 @@ class KnowledgeBot(botpy.Client):
                 item = claim['items'][0]
                 group_delivery = self._ddl_is_group_delivery(item)
                 content = self._ddl_text(item, group_mention=group_delivery)
-                if group_delivery:
+                if group_delivery and not item.get('bot'):
                     result = await message.reply(markdown={'content': content}, msg_type=2, msg_seq=2)
                 else:
                     result = await message.reply(content=content, msg_type=0, msg_seq=2)
@@ -1067,7 +1083,7 @@ class KnowledgeBot(botpy.Client):
             raise web.HTTPUnauthorized()
         try:
             data = await request.json()
-            result = await self.recall_group_message(data.get('group_id'), data.get('message_id'))
+            result = await self._review_recall(data.get('group_id'), data.get('message_id'), '管理员操作')
             return web.json_response(result)
         except (ValueError, AttributeError, TypeError) as exc:
             return web.json_response({'error': str(exc)}, status=400)
@@ -1093,6 +1109,37 @@ class KnowledgeBot(botpy.Client):
         except Exception as exc:
             LOG.warning('MCP_GROUP_WARNING_FAILED error=%s', type(exc).__name__)
             return web.json_response({'error': 'QQ 群提醒发送失败'}, status=502)
+
+    def _recall_context(self, group):
+        cutoff = time.time() - 600
+        return [text for at,text in self._recent_recalls.get(group, ()) if at >= cutoff]
+
+    def _remember_recall(self, group, reason, excerpt, succeeded, total):
+        now = time.time()
+        at = datetime.fromtimestamp(now, BEIJING_TIMEZONE).strftime('%H:%M:%S')
+        outcome = '撤回成功' if succeeded == total else '部分撤回' if succeeded else '撤回失败'
+        text = f'{at} {reason}，{outcome}（成功{succeeded}/{total}条）'
+        if excerpt:
+            text += '，相关片段：' + plain(strip_moderation_urls(excerpt))[:320]
+        history = [(t,s) for t,s in self._recent_recalls.pop(group, ()) if t >= now-600]
+        self._recent_recalls[group] = history[-4:] + [(now,text)]
+        if len(self._recent_recalls)>512:
+            self._recent_recalls.popitem(last=False)
+
+    async def _review_recall(self, group, message_id, reason='群聊骚扰审核'):
+        if not isinstance(group,str) or not isinstance(message_id,str):
+            raise ValueError('缺少群或消息身份')
+        row = self.seen.conn.execute('SELECT content FROM group_context_messages WHERE group_id=? AND message_id=?',
+                                     (group,message_id)).fetchone()
+        try:
+            result = await self.recall_group_message(group,message_id)
+        except Exception:
+            self._remember_recall(group,reason,'',0,1)
+            raise
+        self._remember_recall(group,reason,row[0] if row else '',1,1)
+        self.seen.claim('moderation:' + group + ':' + message_id)
+        self.seen.discard_fragments(group,[message_id])
+        return result
 
     async def recall_group_message(self, group, message_id):
         if not isinstance(group, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', group):
@@ -1233,13 +1280,17 @@ class KnowledgeBot(botpy.Client):
                     LOG.info('HARASSMENT_WARNING_SENT group=%s', group)
                 except Exception as exc:
                     LOG.warning('HARASSMENT_WARNING_FAILED error=%s', type(exc).__name__)
+        succeeded = 0
         for target in [*prior_ids, message_id]:
             try:
                 await self.recall_group_message(group, target)
             except Exception as exc:
                 LOG.warning('MODERATION_RECALL_FAILED error=%s', type(exc).__name__)
             else:
+                succeeded += 1
                 LOG.info('MODERATION_RECALLED parts=%d terms=%s', 1+len(prior_ids), json.dumps(terms, ensure_ascii=False))
+        self._remember_recall(group, '骚扰检测' if sexual_matches else '敏感词检测',
+                              trace_content, succeeded, len(prior_ids)+1)
         await report_task
         return True
 
@@ -1263,6 +1314,9 @@ class KnowledgeBot(botpy.Client):
         while True:
             try:
                 self._split_window.expire(SPLIT_WINDOW_SECONDS)
+                for group in list(self._recent_recalls):
+                    if not self._recall_context(group):
+                        self._recent_recalls.pop(group, None)
                 await self.flush_moderation_reports()
             except Exception as exc:
                 LOG.warning('MODERATION_REPORT_FAILED error=%s', type(exc).__name__)
@@ -1666,6 +1720,7 @@ class KnowledgeBot(botpy.Client):
                 self.seen.clear_history(session)
                 if kind == 'group':
                     self.seen.clear_group_context(getattr(message, 'group_openid', ''))
+                    self._recent_recalls.pop(getattr(message, 'group_openid', ''), None)
                 reply = '已清空当前对话的上下文，我们重新开始。'
             elif route_query in MEMORY_COMMANDS:
                 author = getattr(message, 'author', None)
@@ -1718,7 +1773,11 @@ class KnowledgeBot(botpy.Client):
                     if display_name:
                         meta['member_name'] = display_name
                     if reply_reference:meta['reply_reference']=reply_reference
-                    if kind == 'group':meta['current_member_text']=member_message_text
+                    if kind == 'group':
+                        meta['current_member_text'] = member_message_text
+                        recalls = self._recall_context(group_id)
+                        if recalls:
+                            meta['recent_recalls'] = recalls
                     if quoted_members:meta['quoted_members']=quoted_members
                     if mentioned_members:meta['mentioned_members']=mentioned_members
                     if self.seen.last_sticker_sent(session):meta['previous_sticker_sent']=True

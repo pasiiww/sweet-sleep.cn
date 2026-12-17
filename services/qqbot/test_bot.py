@@ -49,6 +49,53 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('<@everyone>', content)
         self.assertEqual(message.reply.call_args.kwargs['msg_seq'], 2)
 
+    async def test_robot_ddl_proactive_sends_to_group_and_acks(self):
+        item={'kind':'qq_group','scope':'group1','owner':'','bot':True,'recurring':0,
+              'title':'交稿','content':'交稿截止','at':1790000000,'due':1790000000}
+        self.retriever.ddl_delivery=AsyncMock(side_effect=[{'lease':'a','items':[item]},{'ok':True}])
+        self.bot.api.post_group_message=AsyncMock(return_value={'id':'posted'})
+        self.bot.api.post_c2c_message=AsyncMock()
+        with patch('bot.asyncio.sleep',side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.bot._ddl_loop()
+        self.bot.api.post_group_message.assert_awaited_once_with(group_openid='group1',msg_type=0,content='交稿截止')
+        self.bot.api.post_c2c_message.assert_not_awaited()
+        self.retriever.ddl_delivery.assert_any_await('ack',lease='a',sent=True)
+
+    async def test_review_recall_context_preserves_result_not_chat(self):
+        self.seen.observe_group_message(self.identified('测试片段','old'))
+        self.bot.recall_group_message=AsyncMock(return_value={'recalled':True})
+        await self.bot._review_recall('group1','old')
+        self.assertIn('测试片段',self.bot._recall_context('group1')[0])
+        self.assertEqual(self.seen.group_history('group1','next'),[])
+        self.bot.recall_group_message.side_effect=RuntimeError()
+        with self.assertRaises(RuntimeError):
+            await self.bot._review_recall('group1','missing')
+        self.assertIn('撤回失败',self.bot._recall_context('group1')[-1])
+
+    async def test_robot_repeat_plain_group_fallback(self):
+        item={'kind':'qq_group','scope':'group1','owner':'','bot':True,'recurring':1,
+              'title':'打卡','content':'大家好 <@everyone>','at':1790000000,'due':1790086400}
+        self.retriever.ddl_delivery=AsyncMock(side_effect=[{'lease':'a','items':[item]},{'ok':True}])
+        message=self.identified('你好','new')
+        await self.bot._ddl_fallback(message,'group')
+        self.assertEqual(message.reply.call_args.kwargs['msg_type'],0)
+        self.assertEqual(message.reply.call_args.kwargs['content'],'大家好 ＜＠everyone＞')
+        self.assertFalse(self.bot._ddl_is_group_delivery(item|{'bot':False,'owner':'member'}))
+
+    async def test_recall_short_term_context_and_expiry(self):
+        self.retriever.moderation_words=AsyncMock(return_value=['蓝星'])
+        self.bot.recall_group_message=AsyncMock()
+        await self.bot.on_group_message_create(self.identified('蓝星 https://example.com/hidden','bad'))
+        await self.bot.on_group_at_message_create(self.identified('你撤回了什么','why'))
+        recent=self.retriever.search.call_args.kwargs['trace_meta']['recent_recalls']
+        self.assertIn('撤回成功',recent[0])
+        self.assertIn('蓝星',recent[0])
+        self.assertNotIn('hidden',recent[0])
+        self.assertEqual(self.bot._recall_context('other'),[])
+        with patch('bot.time.time',return_value=time.time()+601):
+            self.assertEqual(self.bot._recall_context('group1'),[])
+
     async def test_sticker_real_sdk_routing_and_fallback(self):
         api = SimpleNamespace(post_group_file=AsyncMock(return_value={'file_info':'media'}),
             post_c2c_file=AsyncMock(return_value={'file_info':'media'}),
@@ -449,6 +496,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         _,terms,_,trace=self.retriever.report_moderation_recall.call_args.args
         self.assertEqual(terms,['(蓝/青)星光'])
         self.assertEqual(trace['fragment_ids'],['first','second','third'])
+        self.assertIn('部分撤回（成功2/3条）',self.bot._recall_context('group1')[-1])
         self.assertNotIn('插话',trace['content'])
         self.assertNotIn('完全无关',trace['content'])
         self.bot.mute_group_member.assert_not_awaited()

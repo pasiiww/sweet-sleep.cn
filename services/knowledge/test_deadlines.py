@@ -110,6 +110,78 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(deadlines.owner_context(self.db, 'kb', 'qq_private', 'bob', 'bob'), [])
         self.assertEqual(deadlines.owner_context(self.db, 'kb', 'qq_group', 'g3', 'bob'), [])
 
+    def test_bot_repeat_rolls_forward_and_deduplicates_failed_delivery(self):
+        args=(self.db,'kb','qq_group','g','alice',[],'r1','add')
+        payload=dict(title='打卡',owner='bot',content='早上好',rule_json=json.dumps({'weekdays':list(range(7)),'time':'09:00'}))
+        result=deadlines.manage(*args,**payload)
+        self.assertTrue(result['recurring'])
+        self.assertEqual(deadlines.manage(*args,**payload)['id'],result['id'])
+        self.assertFalse(deadlines.claim(self.db,'kb','proactive')['items'])
+        for day in [0,1,5]:
+            with patch('deadlines.time.time',return_value=self.now+86400*day+3600):
+                first=deadlines.claim(self.db,'kb','proactive')
+                self.assertEqual(first['items'][0]['content'],'早上好')
+                self.assertTrue(first['items'][0]['bot'])
+                self.assertEqual(first['items'][0]['due'], self.now+86400*(day+1)+3600)
+                self.assertFalse(deadlines.claim(self.db,'kb','proactive')['items'])
+                deadlines.ack(self.db,'kb',first['lease'],False)
+                self.assertFalse(deadlines.claim(self.db,'kb','fallback','qq_private','alice')['items'])
+                self.assertFalse(deadlines.claim(self.db,'kb','fallback','qq_group','other')['items'])
+        with patch('deadlines.time.time',return_value=self.now+86400*5+3601):
+            retry=deadlines.claim(self.db,'kb','fallback','qq_group','g')
+            self.assertEqual(len(retry['items']),1)
+            deadlines.ack(self.db,'kb',retry['lease'],True)
+            self.assertFalse(deadlines.claim(self.db,'kb','fallback','qq_group','g')['items'])
+
+    def test_rules_and_pause_resume(self):
+        rule={'every_minutes':30,'start':'2025-12-31T08:00'}
+        self.assertEqual(deadlines.next_time(rule,self.now),self.now+1800)
+        self.assertEqual(deadlines.next_time({'month_day':31,'time':'08:00'},deadlines.parse_date('2026-01-31T08:00')),
+                         deadlines.parse_date('2026-03-31T08:00'))
+        for invalid in [{'weekdays':[]},{'weekdays':[7]},{'month_day':32},{'every_minutes':2},{'weekdays':[2],'time':'24:00'}]:
+            with self.assertRaises(ValueError):
+                deadlines.next_time(invalid,self.now)
+        args=(self.db,'kb','qq_group','g','a',[],'m')
+        item=deadlines.manage(*args,'add',title='每半小时',owner='bot',rule_json=json.dumps(rule))
+        key=item['id']
+        self.assertIn('error',deadlines.manage(self.db,'kb','qq_group','g','b',[],'x','pause',key))
+        self.assertTrue(deadlines.manage(*args,'pause',key)['ok'])
+        with patch('deadlines.time.time',return_value=self.now+4000):
+            self.assertFalse(deadlines.claim(self.db,'kb','proactive')['items'])
+            self.assertTrue(deadlines.manage(*args,'resume',key)['ok'])
+            self.assertFalse(deadlines.claim(self.db,'kb','proactive')['items'])
+            row=self.db.execute('SELECT due FROM ddl_items WHERE id=?',(key,)).fetchone()
+            self.assertEqual(row[0],self.now+5400)
+
+    def test_bot_once_private_edit_delivery_and_fallback(self):
+        payload={'action':'add','title':'开会','kind':'qq_private','scope':'user1','request_id':'event001',
+                 'due':'2026-01-01T09:00','rule':{'times':['2026-01-01T09:00']},'content':'会议开始啦'}
+        result=deadlines.admin_action(self.db,'kb',payload)
+        self.assertTrue(result['bot'])
+        self.assertEqual(deadlines.admin_action(self.db,'kb',payload)['id'],result['id'])
+        updated=deadlines.admin_action(self.db,'kb',{'action':'update','id':result['id'],'due':'2026-01-01T10:00'})
+        self.assertEqual(updated['reminders'],['2026-01-01T10:00:00+08:00'])
+        with patch('deadlines.time.time',return_value=self.now+7200):
+            claim=deadlines.claim(self.db,'kb','proactive')
+            self.assertEqual(claim['items'][0]['content'],'会议开始啦')
+            self.assertIn('error',deadlines.admin_action(self.db,'kb',{'action':'pause','id':result['id']}))
+            deadlines.ack(self.db,'kb',claim['lease'],False)
+            self.assertFalse(deadlines.claim(self.db,'kb','fallback','qq_group','user1')['items'])
+            self.assertTrue(deadlines.claim(self.db,'kb','fallback','qq_private','user1')['items'])
+
+    def test_console_edit_keeps_queue_and_owner(self):
+        item=self.create()
+        data={'action':'update','id':item['id'],'content':'新内容'}
+        self.assertIn('error',deadlines.admin_action(self.db,'other',data))
+        count=self.db.execute('SELECT count(*) FROM ddl_reminders').fetchone()[0]
+        self.assertTrue(deadlines.admin_action(self.db,'kb',data)['ok'])
+        self.assertEqual(self.db.execute('SELECT count(*) FROM ddl_reminders').fetchone()[0],count)
+        self.assertEqual(tuple(self.db.execute('SELECT owner,content FROM ddl_items').fetchone()),('bob','新内容'))
+        data.update(rule={'weekdays':[0],'time':'09:30'})
+        self.assertTrue(deadlines.admin_action(self.db,'kb',data)['recurring'])
+        data.update(rule={},due='2026-01-03T18:00')
+        self.assertFalse(deadlines.admin_action(self.db,'kb',data)['recurring'])
+
     def test_fallback_is_scoped_and_acknowledged(self):
         self.create(rule=json.dumps({'times': ['2026-01-01T09:00']}))
         with patch('deadlines.time.time', return_value=self.now + 3700):
