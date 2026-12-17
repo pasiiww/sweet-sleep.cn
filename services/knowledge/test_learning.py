@@ -268,6 +268,17 @@ class LearningTests(unittest.TestCase):
             c.execute('DELETE FROM learning_jobs');c.execute('DELETE FROM learning_events')
         self.assertEqual(self.api('GET','qa/'+str(created['id']))['source_context'],created['source_context'])
 
+    def test_catalog_changes_are_reviewed_even_with_high_confidence(self):
+        self.api('POST','products',{'kb_id':self.kb,'character':'凯伊','types':[{'name':'换装娃娃'}]})
+        job=self.batch('restricted')
+        result=self.run_job(job,[self.fact('restricted1',question='凯伊三团换装娃娃价格多少？')])
+        proposal=result['details']['changes'][0]['after']
+        self.assertEqual(proposal['publication'],'pending')
+        items=self.api('GET',f'bases/{self.kb}/governance')['items']
+        self.assertEqual(items[0]['batch'],'三团')
+        self.assertTrue(items[0]['product'])
+        self.assertFalse(self.api('POST','retrieve',{'kb_id':self.kb,'query':'凯伊价格'})['results'])
+
     def test_confidence_threshold_and_review(self):
         for confidence,status in [(80,'active'),(79.9,'pending')]:
             job=self.event('confidence'+str(confidence),'凯伊售价100元',is_reply=True)['job_id']

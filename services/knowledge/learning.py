@@ -1,6 +1,7 @@
 """Durable, group-scoped learning jobs. Only platform owners and bound administrators supply facts."""
 import hashlib
 import json
+import governance
 import re
 import secrets
 import time
@@ -305,7 +306,7 @@ def process(app, job):
         preceding=' '.join(r['content'] for mid,r in compact_by_id.items() if mid in preceding_ids)
         cleaned=compact_by_id[event['message_id']]
         query=catalog.normalize(cleaned['content'][:1000]+' '+ ' '.join(q['content'] for q in cleaned.get('reference',{}).get('quotes',[]))[:600]+' '+preceding[-600:])[:2000]
-        result=app.retrieve({'kb_id':job['kb_id'],'query':query,'mode':'keyword','top_k':20})
+        result=app.retrieve({'kb_id':job['kb_id'],'query':query,'mode':'keyword','top_k':20},learning_search=True)
         details['retrievals'].append({'source_id':event['message_id'],'query':query,'results':result['results'],'elapsed_ms':result['elapsed_ms']})
         for r in result['results']:
             if r.get('source_type')=='qa': candidates[r['qa_id']]=True
@@ -391,9 +392,12 @@ def process(app, job):
                 details['changes'].append({'action':'skipped_newer','qa_id':target,'source_id':evidence['message_id'],'reason':'已有记录更新或处理期间已被修改','before':dict(before),'proposed':f,'source_at':utc(evidence['at'])});continue
             if before and before['answer'].strip()==f['answer'].strip() and before['question'].strip()==question.strip():
                 details['changes'].append({'action':'skipped_unchanged','qa_id':target,'source_id':evidence['message_id'],'reason':'内容未变化'});continue
-            active=f['confidence']>=80
+            managed = before and governance.read_policy(c,job['kb_id'],'qa:'+str(target))
+            protected = governance.PROTECTED.search(question+' '+f['answer']) and c.execute(
+                'SELECT 1 FROM circle_products WHERE kb_id=? LIMIT 1',(job['kb_id'],)).fetchone()
+            active=f['confidence']>=80 and not (managed or protected)
             if before and not active:
-                details['changes'].append({'action':'needs_review_existing','qa_id':target,'source_id':evidence['message_id'],'before':dict(before),'proposed':f,'reason':'现有知识的低确定度更新需人工核对'});continue
+                details['changes'].append({'action':'needs_review_existing','qa_id':target,'source_id':evidence['message_id'],'before':dict(before),'proposed':f,'reason':'档案、交易信息或低确定度更新需人工核对'});continue
             if not before and c.execute('SELECT count(*) FROM qa_entries WHERE kb_id=?',(job['kb_id'],)).fetchone()[0]>=1000: raise answers.ModelError('qa_limit')
             previous=json.loads(before['source_context'] or '{}') if before else {}
             history=(previous.get('history') or [])[-9:] if isinstance(previous.get('history'),list) else []
@@ -403,12 +407,16 @@ def process(app, job):
             c.execute("UPDATE qa_entries SET updated_at=?,origin='model',updated_by='model',source_context=?,confidence=?,publication=? WHERE id=?",(utc(evidence['at']),json.dumps(provenance,ensure_ascii=False),f['confidence'],'active' if active else 'pending',row['id']))
             row=dict(c.execute('SELECT * FROM qa_entries WHERE id=?',(row['id'],)).fetchone())
             row['updated_at']=utc(evidence['at'])
+            if not before:
+                governance.attach_learned(c,job['kb_id'],row,f,app.tokens)
             touched.add(row['id'])
             if active:c.execute('INSERT OR REPLACE INTO learned_facts VALUES(?,?,?,?,?,?)',(job['kb_id'],key,row['id'],evidence['at'],evidence['message_id'],evidence['qq']))
             details['changes'].append({'action':('updated' if before else 'created') if active else 'pending_review','qa_id':row['id'],'before':dict(before) if before else None,'after':row,'source_id':evidence['message_id'],'qq':evidence['qq'],'quote':f['quote'],'change_reason':f.get('change_reason',''),'confidence':f['confidence']})
         details['elapsed_ms']=round((time.monotonic()-started)*1000)
         hidden=[model_cfg['api_key'],app.ADMIN_TOKEN,app.READ_TOKEN,getattr(app,'LEARN_TOKEN','')]
         details=app.traces.redact(details,hidden)
+        for change in details['changes']:
+            governance.issue(c,job['kb_id'],change,app.now())
         c.execute("UPDATE learning_jobs SET status='completed',error='',details=? WHERE id=?",(json.dumps(details,ensure_ascii=False),job['id']))
 
 

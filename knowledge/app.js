@@ -242,6 +242,7 @@ $('group-memory-clear').onclick = () => busy($('group-memory-clear'), async () =
   toast('本群记忆已清空');
 });
 function logout() {
+  governanceView.clear();
   $('sticker-add').reset();
   previewTurns.clear();
   state.token = ''; state.bases = []; state.selected = ''; state.context = '';
@@ -260,6 +261,7 @@ $('login-form').addEventListener('submit', async event => {
 $('logout').onclick = logout;
 const views = { stickers:['表情包库','给客服回复，添一点可爱的表情。'], learning:['持续学习','将管理员确认的信息，沉淀为可持续更新的知识。'], qa: ['QA 知识库', '整理常见问题，让每次回答都有合适的参考。'], traces: ['对话 Trace', '从问题到回复，查看每次检索与模型调用的过程。'], 'group-memories':['群聊记忆','按群查看和维护共享长期记忆，群内个人记忆也在这里管理。'], aliases: ['实体别名', '统一名称，让不同称呼都能找到同一份知识。'], documents: ['知识库', '把分散的信息，变成有据可依的回答。'], retrieve: ['召回测试', '在连接大模型之前，先看看知识是否被准确找到。'], integration: ['API 接入', '把你的知识，接入任意大模型工作流。'], settings: ['模型设置', '为你的知识库，连接语义理解能力。'], moderation: ['敏感词', '用清晰的规则拦截群聊中的敏感内容。'], drinks:['饮品推荐','维护群友“/今天喝什么”时会推荐的饮品清单。'] };
 document.querySelectorAll('[data-view]').forEach(button => button.onclick = () => {
+  views.govern=['商品档案与审核','核对商品事实、处理冲突和过期提醒。'];
   views.products=['社团制品','按系列与角色维护多类型制品、参考价格和平台链接。'];
   const view = button.dataset.view;
   document.querySelectorAll('.view').forEach(el => el.hidden = el.id !== 'view-' + view);
@@ -267,6 +269,7 @@ document.querySelectorAll('[data-view]').forEach(button => button.onclick = () =
   $('page-title').textContent = $('breadcrumb').textContent = views[view][0]; $('page-subtitle').textContent = views[view][1];
   $('create-base').hidden = view !== 'documents';
   if (view === 'stickers') loadStickers().catch(error=>toast(error.message));
+  if (view === 'govern') governanceView.open();
   if (view === 'products') {
     $('product-base').innerHTML=state.bases.map(b=>`<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('');
     $('product-base').value=state.selected;loadProducts().catch(error=>toast(error.message));
@@ -1001,7 +1004,7 @@ let qaRows = [], qaKb = '', qaOffset = 0, qaTotal = 0, qaRequest = 0, qaSequence
 const qaValue = row => ({question:row.question.trim(),answer:row.answer.trim()});
 const qaDirty = row => !row.original || row.question.trim() !== row.original.question || row.answer.trim() !== row.original.answer;
 function renderQAs() {
-  $('qa-rows').innerHTML = qaRows.map(row=>`<tr data-qa-row="${row.key}"><td><textarea data-field="question" aria-label="问题 Q ${row.key}" rows="4" maxlength="1000" placeholder="例如：凯伊的价格是多少？">${esc(row.question)}</textarea></td><td><textarea data-field="answer" aria-label="答案 A ${row.key}" rows="5" maxlength="10000" placeholder="填写已确认的参考答案">${esc(row.answer)}</textarea></td><td><span class="badge" data-qa-status></span>${row.original?.publication==='pending'?`<p class="hint">待确认 · 置信度 ${row.original.confidence}%</p><button data-qa-action="approve">确认生效</button><button data-qa-action="reject">拒绝</button>`:row.original?.publication==='rejected'?'<p class="hint">已拒绝 · 不参与检索</p>':row.original?.confidence!=null?`<p class="hint">置信度 ${row.original.confidence}% · 已生效</p>`:''}${row.original?`<p class="hint">${row.original.origin==='model'?'模型写入':'人工写入'}${row.original.origin==='model'&&row.original.updated_by==='manual'?' · 人工修改':''}${row.original.superseded_by?' · 已被 QA '+row.original.superseded_by+' 更新':''}</p>${row.original.source_context&&row.original.source_context!=='{}'?`<details><summary>来源原文 / Debug</summary>${traceText(JSON.stringify(JSON.parse(row.original.source_context),null,2))}</details>`:''}`:''}${row.original?.updated_at?`<p class="hint">更新于 ${esc(new Date(row.original.updated_at).toLocaleString())}</p>`:''}<div class="alias-row-actions"><button class="row-button" data-qa-action="save">保存</button><button class="row-button" data-qa-action="reset">撤销</button><button class="row-button delete" data-qa-action="delete">删除</button></div></td></tr>`).join('');
+  $('qa-rows').innerHTML = qaRows.map(row=>`<tr data-qa-row="${row.key}"><td><textarea data-field="question" aria-label="问题 Q ${row.key}" rows="4" maxlength="1000" placeholder="例如：凯伊的价格是多少？">${esc(row.question)}</textarea></td><td><textarea data-field="answer" aria-label="答案 A ${row.key}" rows="5" maxlength="10000" placeholder="填写已确认的参考答案">${esc(row.answer)}</textarea></td><td><span class="badge" data-qa-status></span>${row.original?.publication==='pending'?`<p class="hint">待确认 · 置信度 ${row.original.confidence}%</p><button data-qa-action="approve">确认生效</button><button data-qa-action="reject">拒绝</button>`:row.original?.publication==='rejected'?'<p class="hint">已拒绝 · 不参与检索</p>':row.original?.lifecycle==='expired'||row.original?.lifecycle==='archived'?`<p class="hint">${row.original.lifecycle==='expired'?'已过期':'已归档'} · 请在商品档案复核</p>`:row.original?.confidence!=null?`<p class="hint">置信度 ${row.original.confidence}% · 已发布</p>`:''}${row.original?`<p class="hint">${row.original.origin==='model'?'模型写入':'人工写入'}${row.original.origin==='model'&&row.original.updated_by==='manual'?' · 人工修改':''}${row.original.superseded_by?' · 已被 QA '+row.original.superseded_by+' 更新':''}</p>${row.original.source_context&&row.original.source_context!=='{}'?`<details><summary>来源原文 / Debug</summary>${traceText(JSON.stringify(JSON.parse(row.original.source_context),null,2))}</details>`:''}`:''}${row.original?.updated_at?`<p class="hint">更新于 ${esc(new Date(row.original.updated_at).toLocaleString())}</p>`:''}<div class="alias-row-actions"><button class="row-button" data-qa-action="save">保存</button><button class="row-button" data-qa-action="reset">撤销</button><button class="row-button delete" data-qa-action="delete">删除</button></div></td></tr>`).join('');
   updateQAs();
 }
 function updateQAs() {

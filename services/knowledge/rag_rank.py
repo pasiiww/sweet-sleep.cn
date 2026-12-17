@@ -17,7 +17,7 @@ INTENTS = {
     'balance': r'尾款|补款',
     'deadline': r'截止|到什么时候|到几号|何时结束',
     'purchase': r'哪里买|在哪买|怎么买|购买|下单|链接|上架|哪里销售',
-    'shipping': r'发货|到货|工期|寄出|配送',
+    'shipping': r'发货|出货|到货|工期|寄出|配送',
     'address': r'收货地址|改地址|修改地址',
     'start': r'开工|开团|开做|制作',
 }
@@ -81,4 +81,8 @@ def score(query, row, catalog, rank=0):
     product = -0.7 if requested_type and title_types and requested_type not in title_types else 0
     scope = -0.45 if re.search(r'第一批|首批|场贩', title) and not re.search(r'第一批|首批|场贩', question) else 0
     source = 0.23 if row.get('source_type') == 'qa' else 0
+    if '店名' in question and '店铺叫什么' in title:
+        source += 0.8
+    if '意向金' in question and '元' in question and '多少份' in title:
+        source += 0.4
     return round(1.1 * overlap + 0.35 * similarity + intent + entity + product + scope + source + min(rank, 0.1), 6)

@@ -39,6 +39,9 @@ def handle(app,c,method,segments,data,params):
     if method in ('PUT','DELETE') and old and data.get('revision')!=old['revision']:
         app.fail(409,'制品已被修改，请刷新后重试')
     if method=='DELETE' and old:
+        if c.execute("SELECT 1 FROM knowledge_policy WHERE kb_id=? AND json_extract(value,'$.product')=? LIMIT 1",
+                     (old['kb_id'],old['id'])).fetchone():
+            app.fail(409,'此制品已绑定知识，请先在商品档案解除关联')
         if old['document_id']: c.execute('DELETE FROM documents WHERE id=?',(old['document_id'],))
         c.execute('DELETE FROM circle_products WHERE id=?',(old['id'],))
         return {'deleted':True}
@@ -105,4 +108,8 @@ def handle(app,c,method,segments,data,params):
         c.execute('DELETE FROM documents WHERE id=?',(doc,));doc=None
     c.execute('INSERT INTO circle_products VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,revision=excluded.revision,updated_at=excluded.updated_at,document_id=excluded.document_id',
               (pid,kb['id'],json.dumps(item,ensure_ascii=False),secrets.token_hex(8),app.now(),doc))
+    if old:
+        for row in c.execute("""SELECT q.id,q.question FROM qa_entries q JOIN knowledge_policy p ON
+            p.kb_id=q.kb_id AND p.ref='qa:'||q.id WHERE q.kb_id=? AND json_extract(p.value,'$.product')=?""",(kb['id'],pid)).fetchall():
+            app.governance.index_scope(c,kb['id'],row['id'],row['question'],app.tokens)
     return public(c.execute('SELECT * FROM circle_products WHERE id=?',(pid,)).fetchone())

@@ -26,6 +26,7 @@ import entities
 import traces
 import qa
 import rag_rank
+import governance
 import learning
 import stickers
 import notifications
@@ -119,6 +120,7 @@ def initialize():
         stickers.initialize(c)
         notifications.initialize(c)
         products.initialize(c)
+        governance.initialize(c)
         maintenance.initialize(c)
         memories.initialize(c)
         impressions.initialize(c)
@@ -386,7 +388,7 @@ def entity_catalog(c, kb_id):
     return json.loads(row[0]) if row else []
 
 
-def retrieve(data):
+def retrieve(data, *, original='', learning_search=False):
     groups = None
     if 'query_groups' in data:
         try:
@@ -408,7 +410,7 @@ def retrieve(data):
         kb = base(c, kb_id)
         k = integer(data, 'top_k', kb['top_k'], 1, 20)
         catalog = entities.Catalog(entity_catalog(c, kb_id))
-        query = catalog.normalize(query)
+        query = governance.expand(catalog.normalize(query))
         if groups:
             try:
                 groups = answers.normalize_query_groups([[catalog.normalize(term) for term in group] for group in groups])
@@ -492,7 +494,10 @@ def retrieve(data):
         else:
             ranking = [(('document', chunk_id),score) for chunk_id,score in ranking]
         results, context, used = [], [], 0
-        for (source_type, item_id), score in ranking[:k]:
+        scope_query = catalog.normalize(original or query or ' '.join(t for group in groups or [] for t in group))
+        for (source_type, item_id), score in ranking:
+            if len(results) >= k:
+                break
             if source_type == 'qa':
                 row = c.execute('SELECT * FROM qa_entries WHERE id=? AND kb_id=?',(item_id,kb_id)).fetchone()
                 if not row: continue
@@ -505,6 +510,8 @@ def retrieve(data):
                 row = c.execute('SELECT c.id AS chunk_id,c.ordinal,c.content,d.id AS document_id,d.title,d.source,d.updated_at FROM chunks c JOIN documents d ON d.id=c.doc_id WHERE c.id=? AND c.kb_id=?', (chunk_id, kb_id)).fetchone()
                 if not row: continue
                 result = dict(row) | {'source_type':'document'}
+            if not learning_search and not governance.visible(c,kb_id,result,scope_query):
+                continue
             prefix = f'[{len(results) + 1}] {result["title"]} (document={result["document_id"]}, chunk={chunk_id})\n'
             available = budget - used - len(prefix) - (2 if context else 0)
             if available <= 0:
@@ -548,7 +555,7 @@ def search_terms(kb_id, terms, original_query='', catalog=None, *, max_results=8
         search = {'query_groups': [term]} if isinstance(term, list) else {'query': term}
         # Widen candidates before reranking; only the final eight consume model context.
         result = retrieve({'kb_id': kb_id, **search, 'mode': 'keyword',
-                           'top_k': 20, 'max_context_chars': 40000})
+                           'top_k': 20, 'max_context_chars': 40000}, original=original_query)
         searches.append({'query': term, 'kind':'original' if isinstance(term,str) and term==original_query else 'generated', 'elapsed_ms': result.get('elapsed_ms', 0), 'hits': [{'chunk_id': row['chunk_id'], 'title': row['title'], 'source_type': row.get('source_type','document'), 'score': row.get('score')} for row in result['results']]})
         for rank, row in enumerate(result['results'], 1):
             key = row['chunk_id']
@@ -559,7 +566,7 @@ def search_terms(kb_id, terms, original_query='', catalog=None, *, max_results=8
         catalog=entities.Catalog([])
         if original_query:
             with db() as c:catalog=entities.Catalog(entity_catalog(c,kb_id))
-    ranking_query=original_query or next((term for term in terms if isinstance(term,str)), '')
+    ranking_query=governance.expand(catalog.normalize(original_query or next((term for term in terms if isinstance(term,str)), '')))
     if not ranking_query:
         ranking_query=' '.join(str(term) for group in terms if isinstance(group,list) for term in group)
     generated=list(dict.fromkeys(t for group in terms if isinstance(group,list) for t in group))
@@ -690,7 +697,12 @@ def respond_pipeline(data, details):
         ranking=qa.search(c,kb_id,hint_query,None,catalog,tokens,8)
         hint_ids=[r[0] for r in ranking]
         hint_ids += [r[0] for r in c.execute("SELECT id FROM qa_entries WHERE kb_id=? AND publication='active' AND superseded_by IS NULL ORDER BY updated_at DESC,id DESC LIMIT 8",(kb_id,)) if r[0] not in hint_ids]
-        qa_hints=[c.execute('SELECT question FROM qa_entries WHERE id=?',(qid,)).fetchone()[0][:300] for qid in hint_ids[:8]]
+        qa_hints=[]
+        for qid in hint_ids:
+            r=c.execute('SELECT question,updated_at FROM qa_entries WHERE id=?',(qid,)).fetchone()
+            if governance.describe(r['question'],r['updated_at'],governance.read_policy(c,kb_id,'qa:'+str(qid)))['status']=='current':
+                qa_hints.append(r['question'][:300])
+            if len(qa_hints)>=8:break
     cfg = cfg | {'previous_sticker_sent':previous_sticker_sent,'current_date':answers.current_date(),'qa_hints':qa_hints,'conversation_history': history, 'reply_reference': reply_reference, 'alias_context': entities.context(hints), '_trace': details}
     details['sticker_policy']={'mode':'advisory','previous_sticker_sent':previous_sticker_sent,'guidance':'频率建议：闲聊类可以较高频率使用表情包，也可以只回复表情包；店铺咨询类控制在50%的轮次以下。'}
     details.update(reply_reference=reply_reference, history_policy={'max_turns':20,'max_chars':24000,'roles':'user/assistant'},current_date=cfg['current_date'],qa_hints=qa_hints,history=history, model=cfg['model'], system_prompt=cfg['system_prompt'], keyword_prompt=cfg['keyword_prompt'])
@@ -1107,6 +1119,9 @@ def api(method, path, data, params):
             data=dict(data,name=stickers.generate_name(cfg,naming_image));auto_sticker_name=True
         except ValueError as exc:fail(400,str(exc))
     with execution_budget.locked(WRITE_LOCK), db() as c:
+        if len(segments)==3 and segments[0]=='bases' and segments[2]=='governance':
+            base(c,segments[1])
+            return governance.handle(sys.modules[__name__],c,segments[1],method,data,params)
         if segments==['private-maintenance-settings']:
             if method not in ('GET','PUT'):fail(405,'不支持此操作')
             try:return maintenance.settings(c,data if method=='PUT' else None)
@@ -1128,6 +1143,8 @@ def api(method, path, data, params):
             c.execute("UPDATE owner_notifications SET status='pending',receipt='',error='' WHERE id=? AND status IN ('failed','uncertain')",(segments[1],))
             return {'ok':True}
         if len(segments)==4 and segments[:2]==['learning','reviews'] and method=='POST':
+            if data.get('revision') and not c.execute("SELECT 1 FROM qa_entries WHERE id=? AND revision=?",(segments[2],data['revision'])).fetchone():
+                fail(409,'候选记录已更新，请刷新后重试')
             try:return learning.review(sys.modules[__name__],c,segments[2],segments[3])
             except ValueError as exc:fail(409,str(exc))
         if segments==['stickers'] and method=='GET':
@@ -1297,6 +1314,9 @@ def api(method, path, data, params):
                     args=[kb['id'],query]+([publication] if publication else [])
                     total=c.execute('SELECT count(*) FROM qa_entries WHERE kb_id=? AND instr(lower(question),lower(?))>0'+predicate,args).fetchone()[0]
                     items=[dict(row) for row in c.execute('SELECT * FROM qa_entries WHERE kb_id=? AND instr(lower(question),lower(?))>0'+predicate+' ORDER BY id DESC LIMIT 20 OFFSET ?',[*args,offset])]
+                    for item in items:
+                        policy=governance.read_policy(c,kb['id'],'qa:'+str(item['id']))
+                        item['lifecycle']=governance.describe(item['question'],item['updated_at'],policy)['status']
                     return {'items':items,'total':total,'offset':offset,'limit':20}
                 if method == 'POST':
                     if c.execute('SELECT count(*) FROM qa_entries WHERE kb_id=?',(kb['id'],)).fetchone()[0] >= 1000:
@@ -1370,10 +1390,15 @@ def save_qa(c, kb_id, data, qa_id=None):
     if qa_id is None:
         qa_id = c.execute('INSERT INTO qa_entries(kb_id,question,answer,revision,updated_at) VALUES(?,?,?,?,?)',(kb_id,question,answer,revision,now())).lastrowid
     else:
+        prior = c.execute('SELECT question FROM qa_entries WHERE id=? AND kb_id=?',(qa_id,kb_id)).fetchone()
+        if not prior: fail(404,'QA 不存在')
+        if prior['question'] != question:
+            c.execute('DELETE FROM learned_facts WHERE kb_id=? AND qa_id=?',(kb_id,qa_id))
         c.execute("UPDATE qa_entries SET question=?,answer=?,revision=?,updated_at=?,updated_by='manual' WHERE id=?",(question,answer,revision,now(),qa_id))
         c.execute('DELETE FROM qa_fts WHERE rowid=?',(qa_id,))
     # Never index A, including when updating or rebuilding a question.
     c.execute('INSERT INTO qa_fts(rowid,question) VALUES(?,?)',(qa_id,' '.join(tokens(question))))
+    governance.index_scope(c,kb_id,qa_id,question,tokens)
     return dict(c.execute('SELECT * FROM qa_entries WHERE id=?',(qa_id,)).fetchone())
 
 
@@ -1433,7 +1458,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not parsed.path.startswith('/knowledge/api/'):
                 assets = {'/knowledge/': ('index.html', 'text/html'), '/knowledge/index.html': ('index.html', 'text/html'),
-                          '/knowledge/app.js': ('app.js', 'text/javascript'), '/knowledge/style.css': ('style.css', 'text/css')}
+                          '/knowledge/app.js': ('app.js', 'text/javascript'),
+                          '/knowledge/governance.js': ('governance.js','text/javascript'), '/knowledge/style.css': ('style.css', 'text/css')}
                 if parsed.path not in assets or self.command not in ('GET', 'HEAD'):
                     fail(404, '页面不存在')
                 filename, mime = assets[parsed.path]

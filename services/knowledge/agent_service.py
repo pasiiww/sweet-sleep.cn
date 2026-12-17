@@ -542,6 +542,7 @@ def answer(app, data, details):
         tools.append(manage_memory)
 
     system = (cfg['system_prompt'] + '\n' + answers.PERSONA_PROMPT
+              + '\n同角色的娃娃、翻面猫、手偶、学生证分别核对。商品或团次有歧义且影响结论时先追问；禁止跨团次、渠道或款式推断。上架不等于仍有货，计划不等于已执行。缺乏有效证据时不要沿用历史答复。'
               + f'\n所有工具合计最多调用{ANSWER_TOOL_LIMIT}次，达到上限后系统会拦截后续调用并根据已取得内容直接回答。回答店铺事实前必须检索；第一次没找到或资料不足时换关键词再查。'
               '\n问候、感谢、闲聊、分享感受或一般交流时正常接话，不要为了回复而搜索知识，也不要转人工；只有用户明确询问店铺或蔚蓝档案事实时才检索。'
               '\n回答《蔚蓝档案》角色、剧情和玩法问题时使用 search_ba_wiki，先选 auto（GameKee）；资料未命中或不足时可改用 bluearchivewiki（日文 Blue Archive Wikiru）。'

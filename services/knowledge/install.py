@@ -35,13 +35,13 @@ if (target / 'server.py').exists():
     shutil.copytree(target, backup_dir / 'app')
 if unit_path.exists():
     shutil.copy2(unit_path, backup_dir / 'sweet-knowledge.service')
-for filename in ('server.py', 'answers.py', 'entities.py', 'traces.py', 'qa.py', 'rag_rank.py',
+for filename in ('server.py', 'answers.py', 'entities.py', 'traces.py', 'qa.py', 'rag_rank.py', 'governance.py',
                  'learning.py', 'learning_context.py', 'stickers.py', 'notifications.py',
                  'products.py', 'maintenance.py', 'summaries.py', 'agent_service.py',
                  'memories.py', 'ba_wiki.py', 'mcp_server.py'):
     shutil.copy2(source / filename, target / filename)
     (target / filename).chmod(0o644)
-for filename in ('index.html', 'style.css', 'app.js'):
+for filename in ('index.html', 'style.css', 'app.js', 'governance.js'):
     shutil.copy2(source / 'static' / filename, target / 'static' / filename)
     (target / 'static' / filename).chmod(0o644)
 if not env_path.exists():
