@@ -583,6 +583,7 @@ async function loadModerationSettings() {
   moderationRules = Array.isArray(cfg.sensitive_words) ? cfg.sensitive_words : [];
   $('harassment-warning-enabled').checked = cfg.harassment_warning_enabled !== false;
   $('image-moderation-enabled').checked = cfg.image_moderation_enabled !== false;
+  $('image-forward-enabled').checked = cfg.image_forward_enabled === true;
   $('impression-harassment-review-enabled').checked = cfg.impression_harassment_review_enabled !== false;
   $('impression-maintenance-enabled').checked = cfg.impression_maintenance_enabled !== false;
   $('impression-harassment-recall-enabled').checked = cfg.impression_harassment_recall_enabled === true;
@@ -592,6 +593,12 @@ async function loadModerationSettings() {
   $('harassment-mute-duration').value = cfg.harassment_mute_duration_minutes ?? 10;
   resetRuleBuilder(); renderModerationRules();
   await loadModerationStats();
+}
+function imageDelivery(value) {
+  if (!value) return '—';
+  const status = {sent:'已发送', failed:'失败', unknown:'结果未知', disabled:'转发关闭', no_admin:'未配置管理员', unavailable:'转发异常'};
+  if (['disabled','no_admin','unavailable'].includes(value)) return status[value];
+  return value.split(',').map((key,i) => `${i+1} · ${status[key] || '结果未知'}`).join(' / ');
 }
 function reviewPagination(id, total, page, load) {
   const el = $(id), pages = Math.max(1, Math.ceil(total / 50));
@@ -616,7 +623,8 @@ async function loadImageObservations(page, request) {
       <td>${esc(traceTime(row.observed))}</td><td>${esc(row.group_key)}</td><td>${esc(row.slot + 1)}</td>
       <td><span class="badge${row.verdict === 'SAFE' ? '' : ' pending'}">${esc(labels[row.verdict])}</span></td>
       <td>${esc(sources[row.source])}</td><td>${row.score == null ? '—' : Number(row.score).toFixed(2)+'%'}</td>
-    </tr>`).join('') || '<tr><td colspan="6">暂无符合条件的观察记录。机器人约每 30 秒同步一次新数据。</td></tr>';
+      <td>${esc(imageDelivery(row.delivery))}</td>
+    </tr>`).join('') || '<tr><td colspan="7">暂无符合条件的观察记录。机器人约每 30 秒同步一次新数据。</td></tr>';
     reviewPagination('image-review-pages', filter.checked ? t.flagged : t.total, page, refreshImageObservations);
   }
   filter.onchange = () => refreshImageObservations();
@@ -807,6 +815,7 @@ $('moderation-settings-form').onsubmit = event => { event.preventDefault(); busy
     sensitive_split_seconds:splitSeconds,
     harassment_warning_enabled:$('harassment-warning-enabled').checked,
     image_moderation_enabled:$('image-moderation-enabled').checked,
+    image_forward_enabled:$('image-forward-enabled').checked,
     impression_harassment_review_enabled:$('impression-harassment-review-enabled').checked,
     impression_maintenance_enabled:$('impression-maintenance-enabled').checked,
     impression_harassment_recall_enabled:$('impression-harassment-recall-enabled').checked,

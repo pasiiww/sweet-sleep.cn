@@ -70,6 +70,20 @@ class ModerationTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT count(*) FROM answer_traces').fetchone()[0], 0)
             self.assertEqual(c.execute('SELECT count(*) FROM daily_queries').fetchone()[0], 0)
 
+    def test_image_forward_only_uses_current_private_maintenance_admins(self):
+        self.call('PUT','owner-notifications',{'enabled':True,'openids':['other-owner']})
+        self.call('PUT','private-maintenance-settings',{'openids':['admin-one','admin-two']})
+        self.assertEqual(self.call('POST','image-review-recipients')['openids'], ['admin-one','admin-two'])
+        self.call('PUT','private-maintenance-settings',{'openids':['admin-two']})
+        self.assertEqual(self.call('POST','image-review-recipients')['openids'], ['admin-two'])
+        with self.assertRaises(app.Problem):
+            self.call('PUT','moderation-settings',{'sensitive_words':[], 'image_forward_enabled':1})
+        for key in ('image_forward_enabled', 'image_moderation_enabled'):
+            config = dict(sensitive_words=[], image_forward_enabled=True, image_moderation_enabled=True)
+            self.call('PUT','moderation-settings',config | {key:False})
+            self.configure([])
+            self.assertEqual(self.call('POST','image-review-recipients'), {'enabled':False,'openids':[]})
+
     def test_observation_stats_are_private_idempotent_and_separate_from_recalls(self):
         kb = self.call('POST', 'bases', {'name': '图片观察'})['id']
         item = {'event_id': 'e' * 64, 'observed': int(time.time()), 'group_key': 'b' * 12,
@@ -77,10 +91,10 @@ class ModerationTests(unittest.TestCase):
         data = {'kb_id': kb, 'events': [item, item | {'event_id': 'a' * 64, 'source': 'model',
                                                     'score': None, 'verdict': 'SAFE'}]}
         for label, key in [('SOFT_PORN', 'b'), ('SEXUAL_HINT', 'c')]:
-            data['events'].append(item | {'event_id': key * 64, 'verdict': label})
+            data['events'].append(item | {'event_id': key * 64, 'verdict': label, 'delivery': 'failed,sent'})
         for _ in range(2):
             self.assertTrue(self.call('POST', 'image-review-events', data)['recorded'])
-        for bad in ({'source': 'exact'}, {'score': 94.99}, {'score': True}, {'source': 'invalid'},
+        for bad in ({'source': 'exact'}, {'score': 94.99}, {'score': True}, {'source': 'invalid'}, {'delivery': 'private_id'},
                     {'group_key': 'https://invalid'}, {'verdict': 'ERROR'}):
             with self.assertRaises(app.Problem):
                 self.call('POST', 'image-review-events', {'kb_id': kb, 'events': [item | bad]})
@@ -90,6 +104,7 @@ class ModerationTests(unittest.TestCase):
                                               model=1, exact=0, similar=3, pending=0))
         self.assertEqual({row['verdict'] for row in stats['flagged']}, {'EXPLICIT', 'SOFT_PORN', 'SEXUAL_HINT'})
         self.assertEqual(stats['flagged'][0]['score'], 95)
+        self.assertEqual(stats['flagged'][0]['delivery'], 'failed,sent')
         self.assertNotIn('event_id', stats['flagged'][0])
         self.assertEqual(self.call('GET', 'moderation-recalls')['total'], 0)
         with app.db() as c:

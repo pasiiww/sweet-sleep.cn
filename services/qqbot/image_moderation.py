@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import hashlib
+import logging
 from io import BytesIO
 import time
 
@@ -9,6 +10,8 @@ from PIL import Image, ImageOps, ImageStat
 
 from image_history import MAX_VISION_IMAGE_PIXELS, image_mime
 
+LOG = logging.getLogger('knowledge-bot')
+HIT_LABELS = {'EXPLICIT': '色情', 'SOFT_PORN': '软色情', 'SEXUAL_HINT': '性暗示'}
 CACHE_SECONDS = 30 * 86400
 CACHE_SIZE = 4096
 MIN_SIMILARITY = 95
@@ -104,10 +107,11 @@ def prepare_image(data):
 
 
 class ImageModeration:
-    def __init__(self, conn, kb_id, classify):
+    def __init__(self, conn, kb_id, classify, forward=None):
         self.conn = conn
         self.scope = 'v2:' + kb_id
         self.classify = classify
+        self.forward = forward
         self.decoding = asyncio.Lock()
         self.pending = {}
         conn.executescript('''
@@ -125,31 +129,39 @@ class ImageModeration:
             CREATE INDEX IF NOT EXISTS image_verdict_shape ON image_verdicts(scope, aspect);
         ''')
 
+        if 'delivery' not in {row[1] for row in conn.execute('PRAGMA table_info(image_review_outbox)')}:
+            with conn:
+                conn.execute('ALTER TABLE image_review_outbox ADD COLUMN delivery TEXT')
+
         # Older caches used a binary flag. Preserve pending reports, but never
         # reuse their binary verdicts under the expanded policy.
         if 'verdict' not in {row[1] for row in conn.execute('PRAGMA table_info(image_verdicts)')}:
             with conn:
                 conn.execute('ALTER TABLE image_verdicts ADD COLUMN verdict TEXT')
 
-    def record(self, group, mid, slot, verdict, source, score=None):
+    def event_keys(self, group, mid, slot):
         # Stable per-attachment IDs allow retries without sending member IDs, URLs or content.
         group_key = hashlib.sha256((self.scope + '\0' + group).encode()).hexdigest()[:12]
         event_id = hashlib.sha256(f'{group_key}\0{mid}\0{slot}'.encode()).hexdigest()
+        return group_key, event_id
+
+    def record(self, group, mid, slot, verdict, source, score=None, delivery=None):
+        group_key, event_id = self.event_keys(group, mid, slot)
         if source in ('download_error', 'review_error'):
             verdict = 'ERROR'
         now = int(time.time())
         with self.conn:
             self.conn.execute('DELETE FROM image_review_outbox WHERE observed<?', (now - CACHE_SECONDS,))
-            self.conn.execute("""INSERT INTO image_review_outbox VALUES(?,?,?,?,?,?,?,?)
+            self.conn.execute("""INSERT INTO image_review_outbox VALUES(?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(scope,event_id) DO UPDATE SET verdict=excluded.verdict,
-                  source=excluded.source,score=excluded.score
+                  source=excluded.source,score=excluded.score,delivery=excluded.delivery
                 WHERE image_review_outbox.verdict IN ('ERROR','UNKNOWN')""",
-                (self.scope, event_id, now, group_key, slot, verdict, source, score))
+                (self.scope, event_id, now, group_key, slot, verdict, source, score, delivery))
 
     async def flush(self, send):
-        rows = self.conn.execute("""SELECT event_id,observed,group_key,slot,verdict,source,score
+        rows = self.conn.execute("""SELECT event_id,observed,group_key,slot,verdict,source,score,delivery
             FROM image_review_outbox WHERE scope=? ORDER BY observed,rowid LIMIT 100""", (self.scope,)).fetchall()
-        keys = ('event_id', 'observed', 'group_key', 'slot', 'verdict', 'source', 'score')
+        keys = ('event_id', 'observed', 'group_key', 'slot', 'verdict', 'source', 'score', 'delivery')
         if rows and await send([dict(zip(keys, row)) for row in rows]):
             with self.conn:
                 self.conn.executemany("""DELETE FROM image_review_outbox
@@ -195,23 +207,41 @@ class ImageModeration:
                 (SELECT rowid FROM image_verdicts ORDER BY checked DESC LIMIT -1 OFFSET ?)''', (CACHE_SIZE,))
         return verdict
 
-    async def review(self, digest, data):
+    async def review(self, digest, data, *, event=None):
+        verdict, source, score, preview = await self._review(digest, data)
+        if event and source != 'small':
+            delivery = None
+            if verdict in HIT_LABELS and self.forward:
+                group_key, event_id = self.event_keys(*event)
+                try:
+                    # For exact cache hits we still need this attachment's own image.
+                    if not preview:
+                        async with self.decoding:
+                            _, preview = await asyncio.to_thread(prepare_image, data)
+                    delivery = await self.forward(event_id, group_key, event[2], HIT_LABELS[verdict], preview)
+                except Exception as exc:
+                    LOG.warning('IMAGE_FORWARD_FAILED error=%s', type(exc).__name__)
+                    delivery = 'unavailable'
+            self.record(*event, verdict, source, score, delivery)
+        return verdict, source, score
+
+    async def _review(self, digest, data):
         hit = self.exact(digest)
         if hit is not None:
-            return hit, 'exact', 100
+            return hit, 'exact', 100, None
         if digest in self.pending:
-            return await asyncio.shield(self.pending[digest][1]), 'pending', 100
+            return await asyncio.shield(self.pending[digest][1]), 'pending', 100, None
         async with self.decoding:
             signature, image = await asyncio.to_thread(prepare_image, data)
             if image is None:
-                return None, 'small', None
+                return None, 'small', None, None
             # A concurrent review may have finished while we decoded this file.
             hit = self.exact(digest)
             if hit is not None:
-                return hit, 'exact', 100
+                return hit, 'exact', 100, image
             hit, score = self.similar(signature)
             if hit is not None:
-                return hit, 'similar', score
+                return hit, 'similar', score, image
             for key, (other, task) in self.pending.items():
                 score = 100 if key == digest else similarity(signature, other)
                 if score >= MIN_SIMILARITY:
@@ -222,4 +252,4 @@ class ImageModeration:
                 task = asyncio.create_task(self._classify(digest, signature, image))
                 self.pending[digest] = (signature, task)
                 task.add_done_callback(lambda _: self.pending.pop(digest, None))
-        return await asyncio.shield(task), source, score
+        return await asyncio.shield(task), source, score, image

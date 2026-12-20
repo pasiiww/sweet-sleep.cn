@@ -2,7 +2,7 @@
 
 独立页面 `/knowledge/`，Python 3.11+ 后端；QQ agent 使用 LangChain 和 DeepSeek 集成。生产数据和凭据位于网站根目录之外；不得把整个仓库复制到公开 web root。
 
-群聊图片审核开关位于「敏感词」，对应 `moderation-settings` 的 `image_moderation_enabled`，默认开启。机器人通过现有读取密钥调用 `POST /knowledge/api/group-image-review`，传入 `kb_id` 和仅含一张图片 data URL 的 `image_data_urls`。沿用启用的客服密钥，使用 `deepseek-flash` 关闭思考，输出限 12 token，独立并发上限 2，不计入个人咨询额度。返回色情（`EXPLICIT`）、软色情（`SOFT_PORN`）、性暗示（`SEXUAL_HINT`）、正常（`SAFE`）或不确定（`UNKNOWN`），前三类均计入命中统计，多类同时命中时按上述顺序只计一类，不在知识服务存图。当前只观察，不触发撤回。机器人使用审核专用密钥向 `POST /knowledge/api/image-review-events` 批量提交脱敏事件，按知识库和附件事件 ID 去重。仅管理员可用 `GET /knowledge/api/image-review-events` 查看近 30 天的汇总及最近记录，观察事件独立于敏感词撤回和 Trace。管理页可直接访问 `/knowledge/#moderation`。图片记录和 `GET /knowledge/api/moderation-recalls?page=1` 的文字命中历史分别按页展示，每页 50 条。放行、缓存和部署细节见[机器人说明](../qqbot/README.md#群聊图片审核)。
+群聊图片审核开关位于「敏感词」，对应 `moderation-settings` 的 `image_moderation_enabled`，默认开启。机器人通过现有读取密钥调用 `POST /knowledge/api/group-image-review`，传入 `kb_id` 和仅含一张图片 data URL 的 `image_data_urls`。沿用启用的客服密钥，使用 `deepseek-flash` 关闭思考，输出限 12 token，独立并发上限 2，不计入个人咨询额度。返回色情（`EXPLICIT`）、软色情（`SOFT_PORN`）、性暗示（`SEXUAL_HINT`）、正常（`SAFE`）或不确定（`UNKNOWN`），前三类均计入命中统计，多类同时命中时按上述顺序只计一类，不在知识服务存图。不触发撤回。命中图片默认私发给私聊维护管理员，可在「敏感词」用 `image_forward_enabled` 独立关闭。仅管理或学习密钥可调用 `POST /knowledge/api/image-review-recipients` 读取启用时的私聊维护名单。观察历史仅增加按名单顺序记录的投递状态，不保存收件人 ID 或图片。机器人使用审核专用密钥向 `POST /knowledge/api/image-review-events` 批量提交脱敏事件，按知识库和附件事件 ID 去重。仅管理员可用 `GET /knowledge/api/image-review-events` 查看近 30 天的汇总及最近记录，观察事件独立于敏感词撤回和 Trace。管理页可直接访问 `/knowledge/#moderation`。图片记录和 `GET /knowledge/api/moderation-recalls?page=1` 的文字命中历史分别按页展示，每页 50 条。放行、缓存和部署细节见[机器人说明](../qqbot/README.md#群聊图片审核)。
 
 ## 能力与边界
 

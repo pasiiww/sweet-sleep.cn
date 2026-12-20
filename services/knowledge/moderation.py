@@ -58,6 +58,8 @@ def initialize(c):
         event_id TEXT NOT NULL, observed INTEGER NOT NULL, group_key TEXT NOT NULL,
         slot INTEGER NOT NULL, verdict TEXT NOT NULL, source TEXT NOT NULL, score REAL,
         PRIMARY KEY(kb_id, event_id))''')
+    if 'delivery' not in {r[1] for r in c.execute('PRAGMA table_info(image_review_events)')}:
+        c.execute('ALTER TABLE image_review_events ADD COLUMN delivery TEXT')
     c.execute('CREATE INDEX IF NOT EXISTS image_review_time ON image_review_events(observed)')
     c.execute('''CREATE TABLE IF NOT EXISTS moderation_recall_events (
         event_hash TEXT NOT NULL, term TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -101,12 +103,17 @@ def record_images(c, kb, events):
                 raise ValueError('缓存匹配分数无效')
         elif score is not None:
             raise ValueError('非匹配记录不能提供相似度')
+        delivery = item.get('delivery')
+        if delivery is not None and (verdict not in ('EXPLICIT', 'SOFT_PORN', 'SEXUAL_HINT')
+                or not isinstance(delivery, str)
+                or not re.fullmatch(r'disabled|no_admin|unavailable|(?:sent|failed|unknown)(?:,(?:sent|failed|unknown)){0,19}', delivery)):
+            raise ValueError('图片私聊投递状态无效')
         if observed >= now - IMAGE_RETENTION:
-            rows.append((kb, event_id, observed, group, slot, verdict, source, score))
+            rows.append((kb, event_id, observed, group, slot, verdict, source, score, delivery))
     c.execute('DELETE FROM image_review_events WHERE observed<?', (now - IMAGE_RETENTION,))
-    c.executemany('''INSERT INTO image_review_events VALUES(?,?,?,?,?,?,?,?)
+    c.executemany('''INSERT INTO image_review_events VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(kb_id,event_id) DO UPDATE SET verdict=excluded.verdict,
-        source=excluded.source, score=excluded.score
+        source=excluded.source, score=excluded.score, delivery=excluded.delivery
         WHERE image_review_events.verdict IN ('ERROR','UNKNOWN')
         AND excluded.verdict NOT IN ('UNKNOWN','ERROR')''', rows)
     return {'recorded': True}
@@ -124,7 +131,7 @@ def image_stats(c, offset=0):
     totals['flagged'] = totals['explicit'] + totals['soft_porn'] + totals['sexual_hint']
 
     def recent(flagged):
-        return [dict(row) for row in c.execute('''SELECT kb_id,observed,group_key,slot,verdict,source,score
+        return [dict(row) for row in c.execute('''SELECT kb_id,observed,group_key,slot,verdict,source,score,delivery
             FROM image_review_events WHERE observed>=? AND (?=0 OR verdict IN ('EXPLICIT','SOFT_PORN','SEXUAL_HINT'))
             ORDER BY observed DESC,rowid DESC LIMIT 50 OFFSET ?''', (cutoff, flagged, offset))]
     return {'totals': totals, 'recent': recent(False), 'flagged': recent(True)}

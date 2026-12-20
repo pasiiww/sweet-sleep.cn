@@ -809,6 +809,26 @@ class Retriever:
             self._drink_weather_expires = time.monotonic() + 60
             return dict(self._drink_weather) if self._drink_weather else None
 
+    async def image_review_recipients(self):
+        # Resolve the private maintenance list at delivery time, never from group input.
+        token = os.environ.get('KB_LEARN_TOKEN', '')
+        if not token:
+            raise RuntimeError('Missing private maintenance credential')
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.post(self.api_root + '/image-review-recipients',
+                    headers={'Authorization': 'Bearer ' + token}, json={}, allow_redirects=False) as response:
+                if response.status != 200:
+                    raise RuntimeError('Image review recipients unavailable')
+                data = await response.json()
+        if data.get('enabled') is not True:
+            return None
+        ids = data.get('openids')
+        if not isinstance(ids, list) or len(ids) > 20 or any(
+                not isinstance(v, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,128}', v) or v.isdecimal()
+                for v in ids):
+            raise ValueError('Invalid private recipients')
+        return list(dict.fromkeys(ids))
+
     async def report_image_reviews(self, events):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
             async with session.post(self.api_root + '/image-review-events',
@@ -960,7 +980,10 @@ class KnowledgeBot(botpy.Client):
                          log_level=logging.INFO, ext_handlers=False, **kwargs)
         self.retriever, self.seen = retriever, seen
         self.images = ImageHistory(seen.conn)
-        self.image_moderation = ImageModeration(seen.conn, retriever.kb_id, getattr(retriever, 'review_image', None))
+        self.image_moderation = ImageModeration(
+            seen.conn, retriever.kb_id, getattr(retriever, 'review_image', None),
+            self.forward_review_image if callable(getattr(retriever, 'image_review_recipients', None)) else None)
+        self._image_upload_slots = asyncio.Semaphore(2)
         self.summaries = GroupSummary(seen.conn)
         self._recent_recalls = OrderedDict()
         self.impressions = GroupImpressions(seen.conn, retriever, self._review_recall)
@@ -1204,6 +1227,44 @@ class KnowledgeBot(botpy.Client):
         await self.api.post_group_message(group_openid=group, msg_id=message_id,
             content=HARASSMENT_WARNING_MESSAGE, msg_type=0, msg_seq=1)
         return {'sent': True}
+
+    async def forward_review_image(self, event_id, group_key, slot, label, preview):
+        if not preview or not preview.startswith('data:image/jpeg;base64,'):
+            return 'unavailable'
+        recipients = await self.retriever.image_review_recipients()
+        if recipients is None:
+            return 'disabled'
+        if not recipients:
+            return 'no_admin'
+        if not self.seen.claim('image-forward:' + event_id):
+            return None
+        content = f'群图审核 · 疑似{label} · 群标识 {group_key} · 附件 {slot+1} · 未撤回'
+        encoded = preview.split(',', 1)[1]
+
+        async def deliver(index, openid):
+            phase = 'upload'
+            try:
+                async with self._image_upload_slots:
+                    # SDK 1.2.1 only exposes URL uploads. Use QQ's private media
+                    # endpoint directly so no original URL or public file is needed.
+                    route = Route('POST', '/v2/users/{openid}/files', openid=openid)
+                    media = await asyncio.wait_for(self.api._http.request(route, json={
+                        'file_type': 1, 'file_data': encoded, 'srv_send_msg': False,
+                    }), 12)
+                    if not media or not media.get('file_info'):
+                        return 'failed'
+                    phase = 'send'
+                    result = await asyncio.wait_for(self.api.post_c2c_message(
+                        openid=openid, content=content, msg_type=7, media={'file_info': media['file_info']}), 12)
+                    return 'sent' if result and result.get('id') else 'unknown'
+            except Exception as exc:
+                LOG.warning('IMAGE_FORWARD_ADMIN_FAILED index=%d phase=%s error=%s',
+                            index, phase, type(exc).__name__)
+                return 'unknown' if phase == 'send' and isinstance(exc, asyncio.TimeoutError) else 'failed'
+
+        statuses = await asyncio.gather(*(deliver(i, oid) for i, oid in enumerate(recipients, 1)))
+        LOG.info('IMAGE_FORWARD_RESULT status=%s', ','.join(statuses))
+        return ','.join(statuses)
 
     async def moderate_group_message(self, message, bot_mentioned=False):
         content = getattr(message, 'content', '') or ''

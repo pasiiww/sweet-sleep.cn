@@ -885,9 +885,16 @@ def api(method, path, data, params):
         fail(405, '不支持此操作')
     if segments == ['drink-weather'] and method == 'GET':
         return drink_weather_snapshot(force_refresh=params.get('refresh', [''])[0] == '1')
+    if segments == ['image-review-recipients'] and method == 'POST':
+        with db() as c:
+            cfg = answer_config(c)
+            enabled = cfg['image_moderation_enabled'] and cfg.get('image_forward_enabled', True)
+            return {'enabled': enabled, 'openids': maintenance.settings(c)['openids'] if enabled else []}
     if segments == ['moderation-settings']:
         if method == 'PUT':
             words = validate_sensitive_words(data.get('sensitive_words'))
+            if 'image_forward_enabled' in data and type(data['image_forward_enabled']) is not bool:
+                fail(400, 'image_forward_enabled 必须为布尔值')
             if 'image_moderation_enabled' in data and type(data['image_moderation_enabled']) is not bool:
                 fail(400, 'image_moderation_enabled 必须为布尔值')
             warning_enabled = data.get('harassment_warning_enabled')
@@ -908,6 +915,7 @@ def api(method, path, data, params):
             with execution_budget.locked(WRITE_LOCK), db() as c:
                 cfg = answer_config(c)
                 cfg['sensitive_words'] = words
+                cfg['image_forward_enabled'] = data.get('image_forward_enabled', cfg.get('image_forward_enabled', True))
                 cfg['image_moderation_enabled'] = data.get('image_moderation_enabled', cfg['image_moderation_enabled'])
                 cfg['sensitive_split_seconds'] = integer(data,'sensitive_split_seconds',
                                                          cfg.get('sensitive_split_seconds',120),0,120)
@@ -938,6 +946,7 @@ def api(method, path, data, params):
                     'sensitive_word_expansions': moderation.expand_sensitive_words(words),
                     'harassment_warning_enabled': cfg.get('harassment_warning_enabled', True),
                     'image_moderation_enabled': cfg['image_moderation_enabled'],
+                    'image_forward_enabled': cfg.get('image_forward_enabled', True),
                     'impression_harassment_recall_enabled': cfg.get('impression_harassment_recall_enabled', False),
                     'impression_harassment_review_enabled': cfg.get('impression_harassment_review_enabled', True),
                     'impression_maintenance_enabled': cfg.get('impression_maintenance_enabled', True),
@@ -953,6 +962,7 @@ def api(method, path, data, params):
                         'sensitive_word_expansions': moderation.expand_sensitive_words(words),
                         'harassment_warning_enabled': cfg.get('harassment_warning_enabled', True),
                         'image_moderation_enabled': cfg['image_moderation_enabled'],
+                        'image_forward_enabled': cfg.get('image_forward_enabled', True),
                         'impression_harassment_recall_enabled': cfg.get('impression_harassment_recall_enabled', False),
                         'impression_harassment_review_enabled': cfg.get('impression_harassment_review_enabled', True),
                         'impression_maintenance_enabled': cfg.get('impression_maintenance_enabled', True),
@@ -1307,6 +1317,7 @@ def api(method, path, data, params):
                        'sensitive_split_seconds': cfg.get('sensitive_split_seconds',120),
                        'harassment_warning_enabled': harassment_warning_enabled,
                        'image_moderation_enabled': cfg['image_moderation_enabled'],
+                       'image_forward_enabled': cfg.get('image_forward_enabled', True),
                        'impression_harassment_recall_enabled': cfg.get('impression_harassment_recall_enabled', False),
                        'impression_harassment_review_enabled': cfg.get('impression_harassment_review_enabled', True),
                        'impression_maintenance_enabled': cfg.get('impression_maintenance_enabled', True),
@@ -1530,7 +1541,7 @@ class Handler(BaseHTTPRequestHandler):
                     (parsed.path == '/knowledge/api/moderation-settings' and self.command == 'GET') or
                     (parsed.path in ('/knowledge/api/moderation-recalls', '/knowledge/api/image-review-events') and self.command == 'POST')):
                 fail(403, '审核专用密钥仅可读取审核配置、提交撤回或图片观察事件')
-            if learner and not admin and not (parsed.path in ('/knowledge/api/private-maintenance','/knowledge/api/private-announcement','/knowledge/api/agent/private-maintenance','/knowledge/api/learning/events','/knowledge/api/owner-notifications/claim','/knowledge/api/owner-notifications/ack') and self.command == 'POST'):
+            if learner and not admin and not (parsed.path in ('/knowledge/api/private-maintenance','/knowledge/api/private-announcement','/knowledge/api/agent/private-maintenance','/knowledge/api/learning/events','/knowledge/api/owner-notifications/claim','/knowledge/api/owner-notifications/ack','/knowledge/api/image-review-recipients') and self.command == 'POST'):
                 fail(403, '学习密钥仅可提交聊天事件或受 OpenID 白名单约束的私聊维护')
             read_paths = (parsed.path in ('/knowledge/api/retrieve', '/knowledge/api/answer', '/knowledge/api/agent/answer', '/knowledge/api/agent/creative', '/knowledge/api/agent/memory', '/knowledge/api/trace-delivery', '/knowledge/api/group-summary', '/knowledge/api/group-impressions', '/knowledge/api/group-image-review', '/knowledge/api/group-harassment-review', '/knowledge/api/group-impression-recalls', '/knowledge/api/ddl-delivery') and self.command == 'POST') or (parsed.path in ('/knowledge/api/group-welcome', '/knowledge/api/drink-menu', '/knowledge/api/drink-weather') and self.command == 'GET')
             if not admin and not learner and not moderator and not read_paths:

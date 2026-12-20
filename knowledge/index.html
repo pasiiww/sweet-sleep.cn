@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>知屿 · 知识库工作台</title><link rel="stylesheet" href="/knowledge/style.css?v=20261220-history"><script src="/knowledge/app.js?v=20261220-history" defer></script><script src="/knowledge/governance.js?v=20261217-govern" defer></script><script src="/knowledge/reminders.js?v=20261218" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>知屿 · 知识库工作台</title><link rel="stylesheet" href="/knowledge/style.css?v=20261220-history"><script src="/knowledge/app.js?v=20261220-private-images" defer></script><script src="/knowledge/governance.js?v=20261217-govern" defer></script><script src="/knowledge/reminders.js?v=20261218" defer></script></head>
 <body>
 <div id="login" class="login-shell"><form id="login-form" class="login-card"><div class="brand-icon">知</div><div class="eyebrow">SWEET SLEEP / KNOWLEDGE</div><h1>让知识，随问即用。</h1><p>管理你的知识，连接大模型的每一次回答。</p><label>管理密钥<input id="token" type="password" required autocomplete="current-password" placeholder="输入你的后台访问密钥"></label><button class="primary" type="submit">进入知识库 <span>↗</span></button><p id="login-error" class="error" role="alert"></p><small>密钥仅保存在当前页面内存中，刷新后需要重新登录。</small></form><div class="login-note">KNOWLEDGE, CONNECTED.</div></div>
 <div id="workspace" class="workspace" hidden>
@@ -103,7 +103,7 @@
       <section class="panel image-observations">
         <div class="panel-heading">
           <div>
-            <h2>群聊图片审核 <span class="badge">仅观察 · 不撤回</span></h2>
+            <h2>群聊图片审核 <span class="badge">不自动撤回</span></h2>
             <p id="image-review-totals" role="status">正在读取近 30 天的记录…</p>
             <p id="image-review-sources"></p>
           </div>
@@ -113,7 +113,7 @@
           <summary>图片检测历史 · 近 30 天</summary>
           <label class="checkbox"><input id="image-review-flagged" type="checkbox">只看命中（色情、软色情、性暗示）</label>
           <div class="table-wrap"><table>
-            <thead><tr><th>审核时间</th><th>群标识（脱敏）</th><th>附件序号</th><th>判定</th><th>来源</th><th>相似度</th></tr></thead>
+            <thead><tr><th>审核时间</th><th>群标识（脱敏）</th><th>附件序号</th><th>判定</th><th>来源</th><th>相似度</th><th>管理员私聊</th></tr></thead>
             <tbody id="image-review-rows"></tbody>
           </table></div>
           <div class="review-pagination" id="image-review-pages"></div>
@@ -147,7 +147,9 @@
         <form id="moderation-settings-form" class="moderation-settings-row">
           <div class="harassment-mute-config">
             <label class="checkbox"><input id="image-moderation-enabled" type="checkbox" aria-describedby="image-moderation-hint">采集群聊图片审核数据</label>
-            <span id="image-moderation-hint" class="hint">默认开启。跳过 QQ 标记的表情和宽高均不超过 255 像素的图片。重复图和高度相似的静态图复用审核结果。新图按原比例缩至长边不超过 546 像素。在宽高比、颜色和对比度接近时，梯度或亮度任一相似度达到 95% 即可复用判定。仅记录审核结果，不撤回消息，不保存图片。</span>
+            <span id="image-moderation-hint" class="hint">默认开启。跳过 QQ 标记的表情和宽高均不超过 255 像素的图片。重复图和高度相似的静态图复用审核结果。新图按原比例缩至长边不超过 546 像素。在宽高比、颜色和对比度接近时，梯度或亮度任一相似度达到 95% 即可复用判定。不撤回消息，不保存图片。</span>
+            <label class="checkbox"><input id="image-forward-enabled" type="checkbox" aria-describedby="image-forward-hint">私聊转发命中图片</label>
+            <span id="image-forward-hint" class="hint">仅将色情、软色情、性暗示三类命中图的审核预览发给「模型设置 → 私聊维护权限」中的管理员。历史里的序号对应发送时的名单顺序。关闭后继续审核，不再私发。</span>
           </div>
           <label class="checkbox"><input id="harassment-warning-enabled" type="checkbox">启用性骚扰提醒</label>
           <span class="hint">关闭后仍会统计并尝试撤回，只不发送提醒。</span>

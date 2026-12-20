@@ -259,15 +259,13 @@ class ImageHistory:
                     continue
                 if review:
                     try:
-                        verdict, source, score = await reviewer.review(digest, buffer)
+                        await reviewer.review(digest, buffer, event=(group, mid, slot))
                     except Exception as exc:
                         # Keep the original /old digest and continue reviewing later attachments.
                         LOG.warning('IMAGE_REVIEW_FAILED error=%s', type(exc).__name__)
-                        verdict, source, score = None, 'review_error', None
+                        reviewer.record(group, mid, slot, None, 'review_error')
                     finally:
                         buffer = None
-                    if source != 'small':
-                        reviewer.record(group, mid, slot, verdict, source, score)
                 if record:
                     with self.conn:
                         self.conn.execute('UPDATE image_occurrences SET hash=? WHERE group_id=? AND message_id=? AND slot=?',

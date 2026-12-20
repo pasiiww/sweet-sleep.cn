@@ -215,6 +215,61 @@ class ImageGroupTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.image_moderation.flush(sender)
         self.assertEqual(sender.await_count, 2)
 
+    async def test_forward_only_hits_with_current_attachment_to_private_maintenance_list(self):
+        recipients = AsyncMock(return_value=['admin-one', 'admin-two'])
+        self.bot.retriever.image_review_recipients = recipients
+        self.bot.image_moderation.forward = self.bot.forward_review_image
+        self.model.side_effect = ['SAFE', 'SOFT_PORN', 'SEXUAL_HINT', 'EXPLICIT', 'UNKNOWN']
+        self.files.update(green=fixture(color='green'), yellow=fixture(color='yellow'),
+                          black=fixture(color='black'), near=fixture(size=(400,300),color='red'))
+        upload = AsyncMock(return_value={'file_info':'private-media'})
+        self.bot.api._http.request = upload
+        self.bot.api.post_c2c_message = AsyncMock(return_value={'id':'ok'})
+        self.bot.api.post_group_message = AsyncMock()
+        event = self.message(*[{'url':url} for url in ('big','other','green','yellow','black','small')])
+        await asyncio.gather(self.bot.on_group_message_create(event), self.bot.on_group_at_message_create(event))
+        self.assertEqual(upload.await_count, 6)
+        self.assertEqual(self.bot.api.post_c2c_message.await_count, 6)
+        self.assertEqual({call.kwargs['openid'] for call in self.bot.api.post_c2c_message.await_args_list},
+                         {'admin-one','admin-two'})
+        for i, name in enumerate(('other','green','yellow')):
+            for call in upload.await_args_list[i*2:i*2+2]:
+                self.assertEqual(call.args[0].path, '/v2/users/{openid}/files')
+                self.assertEqual(call.kwargs['json'], {'file_type':1, 'srv_send_msg':False,
+                    'file_data':prepare_image(self.files[name])[1].split(',',1)[1]})
+            sent = self.bot.api.post_c2c_message.await_args_list[i*2].kwargs
+            self.assertEqual(sent['msg_type'],7)
+            self.assertEqual(sent['media'],{'file_info':'private-media'})
+            self.assertIn(('软色情','性暗示','色情')[i], sent['content'])
+            self.assertNotIn('测试图片', sent['content'])
+        recipients.return_value = ['admin-two']
+        for name in ('other', 'near'):
+            msg = self.message({'url':name}, mid=name)
+            await self.bot.on_group_message_create(msg)
+            await self.bot.on_group_message_create(msg)
+            self.assertEqual(upload.await_args.kwargs['json']['file_data'],
+                             prepare_image(self.files[name])[1].split(',',1)[1])
+        self.assertEqual(self.bot.api.post_c2c_message.await_count, 8)
+        self.assertEqual(self.model.await_count, 5)
+        self.bot.api.post_group_message.assert_not_awaited()
+        self.bot.recall_group_message.assert_not_awaited()
+
+    async def test_failed_recipient_does_not_block_others_and_no_fallback(self):
+        self.bot.retriever.image_review_recipients = AsyncMock(side_effect=[
+            ['admin-one','admin-two'], [], None, RuntimeError()])
+        self.bot.image_moderation.forward = self.bot.forward_review_image
+        self.bot.api._http.request = AsyncMock(side_effect=[RuntimeError(), {'file_info':'second'}])
+        self.bot.api.post_c2c_message = AsyncMock(return_value={'id':'ok'})
+        self.bot.api.post_group_message = AsyncMock()
+        for i in range(4):
+            await self.bot.on_group_message_create(self.message({'url':'big'},mid=str(i)))
+        self.bot.api.post_c2c_message.assert_awaited_once()
+        self.assertEqual(self.bot.api.post_c2c_message.await_args.kwargs['openid'], 'admin-two')
+        self.bot.api.post_group_message.assert_not_awaited()
+        rows = self.seen.conn.execute('SELECT delivery FROM image_review_outbox ORDER BY rowid').fetchall()
+        self.assertEqual(rows,[('failed,sent',), ('no_admin',), ('disabled',), ('unavailable',)])
+        self.assertNotIn('admin-one',str(self.seen.conn.execute('SELECT * FROM image_review_outbox').fetchall()))
+
     async def test_sticker_small_quoted_and_disabled_pass(self):
         event = self.message({'url': 'big', 'is_sticker': True}, {'url': 'small'},
                              {'url': 'big', 'emoji_id': 'abc'}, {'url': 'other', 'sub_type': 1})
