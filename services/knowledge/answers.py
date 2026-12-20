@@ -131,6 +131,7 @@ def defaults():
             'system_prompt': DEFAULT_PROMPT, 'keyword_prompt': KEYWORD_PROMPT, 'handoff_groups': {},
             'group_welcome': DEFAULT_GROUP_WELCOME, 'admin_qq': '471718054', 'admin_name': '落落',
             'sensitive_words': DEFAULT_SENSITIVE_WORDS.copy(), 'harassment_warning_enabled': True,
+            'image_moderation_enabled': True,
             'impression_harassment_recall_enabled': False,
             'impression_harassment_review_enabled': True,
             'impression_maintenance_enabled': True,
@@ -154,7 +155,7 @@ def model_call(cfg, messages, json_mode=False, max_tokens=1000, allow_small_max_
     max_tokens = min(max_tokens, 8192) if allow_small_max_tokens else max(max_tokens, 8192)
     started = time.monotonic()
     record = {'stage': cfg.get('_stage') or ('keywords' if json_mode else 'answer'),
-              'max_tokens': max_tokens, 'thinking': 'enabled', 'reasoning_effort': 'low',
+              'max_tokens': max_tokens, 'thinking': cfg.get('_thinking', 'enabled'), 'reasoning_effort': 'low',
               'timeout_seconds': cfg.get('_timeout', 20)}
     if cfg.get('_trace_hide_content'):
         record['messages'] = [{'role': message.get('role'), 'content_omitted': True,
@@ -187,6 +188,9 @@ def model_call(cfg, messages, json_mode=False, max_tokens=1000, allow_small_max_
 def _model_call(cfg, messages, json_mode=False, max_tokens=8192):
     payload = {'model': cfg['model'], 'thinking': {'type': 'enabled'}, 'reasoning_effort': 'low',
                'max_tokens': min(max_tokens, 8192), 'stream': False, 'messages': messages}
+    if cfg.get('_thinking') == 'disabled':
+        payload['thinking'] = {'type': 'disabled'}
+        del payload['reasoning_effort']
     if cfg.get('_tools'):
         payload.update(tools=cfg['_tools'], parallel_tool_calls=False)
     if json_mode:

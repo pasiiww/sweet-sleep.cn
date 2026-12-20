@@ -10,6 +10,7 @@ import re
 from urllib.parse import urlsplit
 
 import aiohttp
+from compat import is_sticker
 
 LOG = logging.getLogger('knowledge-bot')
 MAX_BYTES = 20 * 1024 * 1024
@@ -21,6 +22,13 @@ BEIJING = timezone(timedelta(hours=8))
 
 def field(obj, key, default=''):
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+
+def small_image(attachment):
+    try:
+        return all(0 < int(field(attachment, name)) <= 255 for name in ('width', 'height'))
+    except (TypeError, ValueError, OverflowError):
+        return False  # Missing SDK dimensions are checked on the downloaded file.
 
 
 class PublicResolver(aiohttp.resolver.ThreadedResolver):
@@ -47,7 +55,7 @@ def image_url(value):
     return parts._replace(scheme='https', netloc=host).geturl()
 
 
-async def hash_image(url, api=None):
+async def hash_image(url, api=None, buffer=None):
     url = image_url(url)
     headers = {'Accept-Encoding': 'identity'}
     # The media host requires bot auth. Never send credentials to other hosts or redirects.
@@ -70,6 +78,8 @@ async def hash_image(url, api=None):
                 if size > MAX_BYTES:
                     raise ValueError('Image too large')
                 digest.update(chunk)
+                if buffer is not None:
+                    buffer.extend(chunk)
             if not size:
                 raise ValueError('Empty image')
             return digest.hexdigest()
@@ -172,6 +182,7 @@ class ImageHistory:
     def __init__(self, connection):
         self.conn = connection
         self.capacity = asyncio.Semaphore(4)
+        self.review_capacity = asyncio.Semaphore(2)
         self.pending = {}
         self.conn.executescript('''
             CREATE TABLE IF NOT EXISTS image_occurrences (
@@ -186,34 +197,32 @@ class ImageHistory:
                 ON image_occurrences(group_id, msg_idx);
         ''')
 
-    async def observe(self, message):
+    async def observe(self, message, reviewer=None):
         group, mid = field(message, 'group_openid'), field(message, 'id')
-        author = field(message, 'author', None)
-        member = field(author, 'member_openid')
         attachments = field(message, 'attachments', []) or []
         images = [(i, a) for i, a in enumerate(attachments)
                   if str(field(a, 'content_type')).lower().split('/')[0] == 'image']
-        if not group or not mid or not member or not images:
+        if not group or not mid or not images:
             return
         key = (group, mid)
         if key in self.pending:
-            await asyncio.shield(self.pending[key])
-            return
-        task = asyncio.create_task(self._record(message, images))
+            return await asyncio.shield(self.pending[key])
+        task = asyncio.create_task(self._record(message, images, reviewer))
         self.pending[key] = task
         try:
-            await asyncio.shield(task)
+            return await asyncio.shield(task)
         finally:
             if task.done():
                 self.pending.pop(key, None)
             else:
                 task.add_done_callback(lambda _: self.pending.pop(key, None))
 
-    async def _record(self, message, images):
+    async def _record(self, message, images, reviewer):
         group, mid = message.group_openid, message.id
         meta = field(message, 'sweet_learning', {}) or {}
         idx = meta.get('msg_idx', '')
-        author = message.author
+        author = field(message, 'author', None)
+        member = field(author, 'member_openid')
         name = field(message, 'sweet_sender_name') or field(author, 'username') or field(author, 'nickname')
         try:
             at = datetime.fromisoformat(str(message.timestamp).replace('Z', '+00:00'))
@@ -222,25 +231,47 @@ class ImageHistory:
             sent_at = at.timestamp()
         except (AttributeError, ValueError, TypeError, OverflowError):
             LOG.warning('IMAGE_RECORD_FAILED reason=invalid_timestamp')
-            return
-        for slot, attachment in images:
+            sent_at = None
+        record = bool(member and sent_at is not None)
+        if record:
             with self.conn:
-                self.conn.execute('''INSERT INTO image_occurrences VALUES(?,?,?,?,NULL,?,?,?)
+                self.conn.executemany('''INSERT INTO image_occurrences VALUES(?,?,?,?,NULL,?,?,?)
                     ON CONFLICT(group_id,message_id,slot) DO UPDATE SET
                     msg_idx=CASE WHEN excluded.msg_idx<>'' THEN excluded.msg_idx ELSE image_occurrences.msg_idx END''',
-                    (group, mid, slot, idx, author.member_openid, str(name or '')[:100], sent_at))
+                    [(group, mid, slot, idx, member, str(name or '')[:100], sent_at) for slot, _ in images])
         for slot, attachment in images:
-            if self.conn.execute('SELECT hash FROM image_occurrences WHERE group_id=? AND message_id=? AND slot=?',
-                                 (group, mid, slot)).fetchone()[0]:
+            review = reviewer is not None and not is_sticker(attachment) and not small_image(attachment)
+            row = self.conn.execute('SELECT hash FROM image_occurrences WHERE group_id=? AND message_id=? AND slot=?',
+                                    (group, mid, slot)).fetchone()
+            if not review and (not record or (row and row[0])):
                 continue
-            try:
-                async with self.capacity:
-                    digest = await hash_image(field(attachment, 'url'), field(message, '_api', None))
-                with self.conn:
-                    self.conn.execute('UPDATE image_occurrences SET hash=? WHERE group_id=? AND message_id=? AND slot=?',
-                                      (digest, group, mid, slot))
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError, RuntimeError) as exc:
-                LOG.warning('IMAGE_HASH_FAILED error=%s', type(exc).__name__)
+            if review and row and row[0] and reviewer.exact(row[0]) is not None:
+                continue
+            async with self.review_capacity if review else self.capacity:
+                buffer = bytearray() if review else None
+                try:
+                    digest = await hash_image(field(attachment, 'url'), field(message, '_api', None), buffer)
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError, RuntimeError) as exc:
+                    LOG.warning('IMAGE_HASH_FAILED error=%s', type(exc).__name__)
+                    if review:
+                        reviewer.record(group, mid, slot, None, 'download_error')
+                    buffer = None
+                    continue
+                if review:
+                    try:
+                        verdict, source, score = await reviewer.review(digest, buffer)
+                    except Exception as exc:
+                        # Keep the original /old digest and continue reviewing later attachments.
+                        LOG.warning('IMAGE_REVIEW_FAILED error=%s', type(exc).__name__)
+                        verdict, source, score = None, 'review_error', None
+                    finally:
+                        buffer = None
+                    if source != 'small':
+                        reviewer.record(group, mid, slot, verdict, source, score)
+                if record:
+                    with self.conn:
+                        self.conn.execute('UPDATE image_occurrences SET hash=? WHERE group_id=? AND message_id=? AND slot=?',
+                                          (digest, group, mid, slot))
 
     async def lookup(self, message):
         meta = field(message, 'sweet_learning', {}) or {}

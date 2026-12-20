@@ -888,6 +888,8 @@ def api(method, path, data, params):
     if segments == ['moderation-settings']:
         if method == 'PUT':
             words = validate_sensitive_words(data.get('sensitive_words'))
+            if 'image_moderation_enabled' in data and type(data['image_moderation_enabled']) is not bool:
+                fail(400, 'image_moderation_enabled 必须为布尔值')
             warning_enabled = data.get('harassment_warning_enabled')
             if warning_enabled is not None and type(warning_enabled) is not bool:
                 fail(400, 'harassment_warning_enabled 必须为布尔值')
@@ -906,6 +908,7 @@ def api(method, path, data, params):
             with execution_budget.locked(WRITE_LOCK), db() as c:
                 cfg = answer_config(c)
                 cfg['sensitive_words'] = words
+                cfg['image_moderation_enabled'] = data.get('image_moderation_enabled', cfg['image_moderation_enabled'])
                 cfg['sensitive_split_seconds'] = integer(data,'sensitive_split_seconds',
                                                          cfg.get('sensitive_split_seconds',120),0,120)
                 if warning_enabled is not None:
@@ -934,6 +937,7 @@ def api(method, path, data, params):
                     'sensitive_split_seconds': cfg['sensitive_split_seconds'],
                     'sensitive_word_expansions': moderation.expand_sensitive_words(words),
                     'harassment_warning_enabled': cfg.get('harassment_warning_enabled', True),
+                    'image_moderation_enabled': cfg['image_moderation_enabled'],
                     'impression_harassment_recall_enabled': cfg.get('impression_harassment_recall_enabled', False),
                     'impression_harassment_review_enabled': cfg.get('impression_harassment_review_enabled', True),
                     'impression_maintenance_enabled': cfg.get('impression_maintenance_enabled', True),
@@ -948,6 +952,7 @@ def api(method, path, data, params):
                         'sensitive_split_seconds': cfg.get('sensitive_split_seconds',120),
                         'sensitive_word_expansions': moderation.expand_sensitive_words(words),
                         'harassment_warning_enabled': cfg.get('harassment_warning_enabled', True),
+                        'image_moderation_enabled': cfg['image_moderation_enabled'],
                         'impression_harassment_recall_enabled': cfg.get('impression_harassment_recall_enabled', False),
                         'impression_harassment_review_enabled': cfg.get('impression_harassment_review_enabled', True),
                         'impression_maintenance_enabled': cfg.get('impression_maintenance_enabled', True),
@@ -983,10 +988,29 @@ def api(method, path, data, params):
                 except LookupError as exc:
                     fail(404, str(exc))
         fail(405, '不支持此操作')
+    if method == 'GET' and segments in (['image-review-events'], ['moderation-recalls']):
+        page = params.get('page', ['1'])[0]
+        if not re.fullmatch(r'[1-9][0-9]{0,6}', page):
+            fail(400, '历史页码无效')
+        offset = (int(page) - 1) * 50
+        with db() as c:
+            if segments == ['image-review-events']:
+                return moderation.image_stats(c, offset)
+            result = moderation.stats(c)
+            if 'page' in params:
+                result['history'] = moderation.word_history(c, offset)
+            return result
+    if segments == ['image-review-events']:
+        if method == 'POST':
+            kb = string(data, 'kb_id', 80, True)
+            with execution_budget.locked(WRITE_LOCK), db() as c:
+                base(c, kb)
+                try:
+                    return moderation.record_images(c, kb, data.get('events'))
+                except ValueError as exc:
+                    fail(400, str(exc))
+        fail(405, '不支持此操作')
     if segments == ['moderation-recalls']:
-        if method == 'GET':
-            with db() as c:
-                return moderation.stats(c)
         if method == 'POST':
             with execution_budget.locked(WRITE_LOCK), db() as c:
                 try:
@@ -1086,6 +1110,8 @@ def api(method, path, data, params):
         return summaries.respond(sys.modules[__name__], data)
     if segments == ['group-impressions'] and method == 'POST':
         return impressions.respond(sys.modules[__name__], data)
+    if segments == ['group-image-review'] and method == 'POST':
+        return moderation.review_image(sys.modules[__name__], data)
     if segments == ['group-harassment-review'] and method == 'POST':
         return harassment_review.respond(sys.modules[__name__], data)
     if segments == ['group-impression-recalls'] and method == 'POST':
@@ -1280,6 +1306,7 @@ def api(method, path, data, params):
                        'sensitive_words': words,
                        'sensitive_split_seconds': cfg.get('sensitive_split_seconds',120),
                        'harassment_warning_enabled': harassment_warning_enabled,
+                       'image_moderation_enabled': cfg['image_moderation_enabled'],
                        'impression_harassment_recall_enabled': cfg.get('impression_harassment_recall_enabled', False),
                        'impression_harassment_review_enabled': cfg.get('impression_harassment_review_enabled', True),
                        'impression_maintenance_enabled': cfg.get('impression_maintenance_enabled', True),
@@ -1501,11 +1528,11 @@ class Handler(BaseHTTPRequestHandler):
                 fail(401, '请输入有效的访问密钥')
             if moderator and not admin and not (
                     (parsed.path == '/knowledge/api/moderation-settings' and self.command == 'GET') or
-                    (parsed.path == '/knowledge/api/moderation-recalls' and self.command == 'POST')):
-                fail(403, '敏感词专用密钥仅可读取敏感词或提交撤回事件')
+                    (parsed.path in ('/knowledge/api/moderation-recalls', '/knowledge/api/image-review-events') and self.command == 'POST')):
+                fail(403, '审核专用密钥仅可读取审核配置、提交撤回或图片观察事件')
             if learner and not admin and not (parsed.path in ('/knowledge/api/private-maintenance','/knowledge/api/private-announcement','/knowledge/api/agent/private-maintenance','/knowledge/api/learning/events','/knowledge/api/owner-notifications/claim','/knowledge/api/owner-notifications/ack') and self.command == 'POST'):
                 fail(403, '学习密钥仅可提交聊天事件或受 OpenID 白名单约束的私聊维护')
-            read_paths = (parsed.path in ('/knowledge/api/retrieve', '/knowledge/api/answer', '/knowledge/api/agent/answer', '/knowledge/api/agent/creative', '/knowledge/api/agent/memory', '/knowledge/api/trace-delivery', '/knowledge/api/group-summary', '/knowledge/api/group-impressions', '/knowledge/api/group-harassment-review', '/knowledge/api/group-impression-recalls', '/knowledge/api/ddl-delivery') and self.command == 'POST') or (parsed.path in ('/knowledge/api/group-welcome', '/knowledge/api/drink-menu', '/knowledge/api/drink-weather') and self.command == 'GET')
+            read_paths = (parsed.path in ('/knowledge/api/retrieve', '/knowledge/api/answer', '/knowledge/api/agent/answer', '/knowledge/api/agent/creative', '/knowledge/api/agent/memory', '/knowledge/api/trace-delivery', '/knowledge/api/group-summary', '/knowledge/api/group-impressions', '/knowledge/api/group-image-review', '/knowledge/api/group-harassment-review', '/knowledge/api/group-impression-recalls', '/knowledge/api/ddl-delivery') and self.command == 'POST') or (parsed.path in ('/knowledge/api/group-welcome', '/knowledge/api/drink-menu', '/knowledge/api/drink-weather') and self.command == 'GET')
             if not admin and not learner and not moderator and not read_paths:
                 fail(403, '召回密钥仅可调用检索接口')
             if parsed.path in ('/knowledge/api/stickers/upload','/knowledge/api/products/upload') and self.command=='POST':

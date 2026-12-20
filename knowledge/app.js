@@ -255,12 +255,14 @@ $('login-form').addEventListener('submit', async event => {
   event.preventDefault(); $('login-error').textContent = '';
   await busy(event.submitter, async () => {
     state.token = $('token').value.trim();
-    try { await refresh(); await loadSettings(); await loadAnswerSettings(); await loadModerationSettings(); $('login').hidden = true; $('workspace').hidden = false; $('token').value = ''; }
+    try { await refresh(); await loadSettings(); await loadAnswerSettings(); await loadModerationSettings(); $('login').hidden = true; $('workspace').hidden = false; $('token').value = '';
+      if (location.hash === '#moderation') document.querySelector('[data-view="moderation"]').click();
+    }
     catch (error) { $('login-error').textContent = error.message; state.token = ''; }
   });
 });
 $('logout').onclick = logout;
-const views = { stickers:['表情包库','给客服回复，添一点可爱的表情。'], learning:['持续学习','将管理员确认的信息，沉淀为可持续更新的知识。'], qa: ['QA 知识库', '整理常见问题，让每次回答都有合适的参考。'], traces: ['对话 Trace', '从问题到回复，查看每次检索与模型调用的过程。'], 'group-memories':['群聊记忆','按群查看和维护共享长期记忆，群内个人记忆也在这里管理。'], aliases: ['实体别名', '统一名称，让不同称呼都能找到同一份知识。'], documents: ['知识库', '把分散的信息，变成有据可依的回答。'], retrieve: ['召回测试', '在连接大模型之前，先看看知识是否被准确找到。'], integration: ['API 接入', '把你的知识，接入任意大模型工作流。'], settings: ['模型设置', '为你的知识库，连接语义理解能力。'], moderation: ['敏感词', '用清晰的规则拦截群聊中的敏感内容。'], drinks:['饮品推荐','维护群友“/今天喝什么”时会推荐的饮品清单。'] };
+const views = { stickers:['表情包库','给客服回复，添一点可爱的表情。'], learning:['持续学习','将管理员确认的信息，沉淀为可持续更新的知识。'], qa: ['QA 知识库', '整理常见问题，让每次回答都有合适的参考。'], traces: ['对话 Trace', '从问题到回复，查看每次检索与模型调用的过程。'], 'group-memories':['群聊记忆','按群查看和维护共享长期记忆，群内个人记忆也在这里管理。'], aliases: ['实体别名', '统一名称，让不同称呼都能找到同一份知识。'], documents: ['知识库', '把分散的信息，变成有据可依的回答。'], retrieve: ['召回测试', '在连接大模型之前，先看看知识是否被准确找到。'], integration: ['API 接入', '把你的知识，接入任意大模型工作流。'], settings: ['模型设置', '为你的知识库，连接语义理解能力。'], moderation: ['敏感词', '查看群聊图片检测结果、敏感词命中历史和审核规则。'], drinks:['饮品推荐','维护群友“/今天喝什么”时会推荐的饮品清单。'] };
 document.querySelectorAll('[data-view]').forEach(button => button.onclick = () => {
   views.reminders=['DDL 与提醒','管理机器人和成员的提醒，所有时间均为北京时间。'];
   views.govern=['商品档案与审核','核对商品事实、处理冲突和过期提醒。'];
@@ -580,6 +582,7 @@ async function loadModerationSettings() {
   const cfg = await api('moderation-settings');
   moderationRules = Array.isArray(cfg.sensitive_words) ? cfg.sensitive_words : [];
   $('harassment-warning-enabled').checked = cfg.harassment_warning_enabled !== false;
+  $('image-moderation-enabled').checked = cfg.image_moderation_enabled !== false;
   $('impression-harassment-review-enabled').checked = cfg.impression_harassment_review_enabled !== false;
   $('impression-maintenance-enabled').checked = cfg.impression_maintenance_enabled !== false;
   $('impression-harassment-recall-enabled').checked = cfg.impression_harassment_recall_enabled === true;
@@ -590,9 +593,64 @@ async function loadModerationSettings() {
   resetRuleBuilder(); renderModerationRules();
   await loadModerationStats();
 }
-async function loadModerationStats() {
-  const [stats, pending] = await Promise.all([api('moderation-recalls'), api('moderation-candidates')]);
+function reviewPagination(id, total, page, load) {
+  const el = $(id), pages = Math.max(1, Math.ceil(total / 50));
+  el.hidden = pages === 1 && page === 1;
+  el.innerHTML = `<button type="button" ${page===1?'disabled':''}>上一页</button><span>第 ${page} / ${pages} 页</span><button type="button" ${page>=pages?'disabled':''}>下一页</button>`;
+  el.firstElementChild.onclick = () => load(page-1);
+  el.lastElementChild.onclick = () => load(page+1);
+}
+let imageReviewRequest = 0, wordHistoryRequest = 0;
+async function loadImageObservations(page, request) {
+  const data = await api('image-review-events?page=' + page);
+  if (request !== imageReviewRequest) return;
+  const t = data.totals;
+  $('image-review-totals').textContent = `近 30 天共 ${t.total} 张 · 命中 ${t.flagged}（色情 ${t.explicit}、软色情 ${t.soft_porn}、性暗示 ${t.sexual_hint}） · 正常 ${t.total-t.flagged-t.uncertain-t.errors} · 不确定 ${t.uncertain} · 失败 ${t.errors}`;
+  $('image-review-sources').textContent = `模型返回 ${t.model} · 原图复用 ${t.exact} · 相似图复用 ${t.similar} · 并发合并 ${t.pending} · 表情和小图不计入`;
+  const labels = {EXPLICIT:'色情', SOFT_PORN:'软色情', SEXUAL_HINT:'性暗示', SAFE:'正常', UNKNOWN:'不确定', ERROR:'失败'};
+  const sources = {model:'模型', exact:'原图缓存', similar:'相似图缓存', pending:'并发合并', download_error:'下载失败', review_error:'审核失败'};
+  const filter = $('image-review-flagged');
+  function render() {
+    const items = filter.checked ? data.flagged : data.recent;
+    $('image-review-rows').innerHTML = items.map(row => `<tr>
+      <td>${esc(traceTime(row.observed))}</td><td>${esc(row.group_key)}</td><td>${esc(row.slot + 1)}</td>
+      <td><span class="badge${row.verdict === 'SAFE' ? '' : ' pending'}">${esc(labels[row.verdict])}</span></td>
+      <td>${esc(sources[row.source])}</td><td>${row.score == null ? '—' : Number(row.score).toFixed(2)+'%'}</td>
+    </tr>`).join('') || '<tr><td colspan="6">暂无符合条件的观察记录。机器人约每 30 秒同步一次新数据。</td></tr>';
+    reviewPagination('image-review-pages', filter.checked ? t.flagged : t.total, page, refreshImageObservations);
+  }
+  filter.onchange = () => refreshImageObservations();
+  render();
+}
+function refreshImageObservations(page = 1) {
+  const request = ++imageReviewRequest;
+  loadImageObservations(page, request).catch(() => {
+    if (request !== imageReviewRequest) return;
+    $('image-review-pages').hidden = true;
+    $('image-review-totals').textContent = '读取图片审核数据失败，请稍后刷新。';
+    $('image-review-sources').textContent = '';
+    $('image-review-rows').replaceChildren();
+    $('image-review-flagged').onchange = null;
+  });
+}
+$('image-review-refresh').onclick = () => refreshImageObservations();
+
+async function loadWordHistory(page = 1) {
+  const request = ++wordHistoryRequest;
+  const stats = await api('moderation-recalls?page=' + page);
+  if (request !== wordHistoryRequest) return;
+  $('word-history-count').textContent = stats.total + ' 次';
+  $('word-history-rows').innerHTML = stats.history.map(item => `<tr>
+    <td>${esc(new Date(item.at).toLocaleString('zh-CN'))}</td>
+    <td>${esc(item.terms.join('、'))}</td>
+    <td>${item.trace_id ? `<button type="button" data-trace="${esc(item.trace_id)}">查看详情</button>` : '无可用 Trace'}</td>
+  </tr>`).join('') || '<tr><td colspan="3">暂时没有命中记录</td></tr>';
+  reviewPagination('word-history-pages', stats.total, page, next => loadWordHistory(next).catch(error=>toast(error.message)));
   $('moderation-stats').textContent = `累计命中 ${Number(stats.total || 0).toLocaleString()} 次（按触发计，不受撤回结果影响） · 当前 ${moderationRules.length} 条规则`;
+}
+async function loadModerationStats() {
+  refreshImageObservations();
+  const [pending] = await Promise.all([api('moderation-candidates'), loadWordHistory()]);
   const items = pending.items || [];
   $('moderation-candidates').innerHTML = `<div class="candidate-heading"><strong>待审核词条</strong><span class="badge">${items.length}</span></div>${items.length ? items.map((item,index)=>`<div class="moderation-candidate"><span><b>${esc(item.term)}</b><small>命中 ${Number(item.hit_count).toLocaleString()} 次 · 最近 ${esc(new Date(item.last_seen).toLocaleString())}</small></span><div class="actions"><button type="button" data-moderation-review="approve" data-index="${index}">加入规则</button><button type="button" data-moderation-review="reject" data-index="${index}">忽略</button></div></div>`).join('') : '<p class="hint">当前没有待审核词条。</p>'}`;
   $('moderation-candidates').onclick = event => {
@@ -748,6 +806,7 @@ $('moderation-settings-form').onsubmit = event => { event.preventDefault(); busy
     sensitive_words:moderationRules,
     sensitive_split_seconds:splitSeconds,
     harassment_warning_enabled:$('harassment-warning-enabled').checked,
+    image_moderation_enabled:$('image-moderation-enabled').checked,
     impression_harassment_review_enabled:$('impression-harassment-review-enabled').checked,
     impression_maintenance_enabled:$('impression-maintenance-enabled').checked,
     impression_harassment_recall_enabled:$('impression-harassment-recall-enabled').checked,
@@ -997,7 +1056,7 @@ function renderTraceHarassmentReview(review) {
     : `最近 ${review.scan_window_seconds / 60} 分钟 · 扫描 ${review.scan_count || 0} 条 · 命中 ${review.flagged || 0} 条${review.indices?.length ? '（消息序号：'+review.indices.join('、')+'）' : ''}`;
   return `<h3>性骚扰判断任务</h3><p class="hint">${reviewStatus}</p><p class="hint">${review.recall_enabled ? '撤回开关已开启，机器人尝试撤回' : '撤回开关关闭，未调用撤回接口'}</p>${recall}`;
 }
-$('trace-list').onclick = event => {
+$('word-history-rows').onclick = $('trace-list').onclick = event => {
   const button = event.target.closest('[data-trace]');
   if (!button) return;
   busy(button, async () => {

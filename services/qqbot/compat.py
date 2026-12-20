@@ -15,6 +15,18 @@ def _field(obj, name):
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
+def is_sticker(attachment):
+    # Use attachment-level signals only. A face in the caption does not exempt
+    # another picture in the same message.
+    return (any(_field(attachment, key) in (True, '1', 'true') for key in ('is_sticker', 'is_emoji', 'is_emoticon', 'is_face'))
+            or any(_field(attachment, key) for key in ('emoji_id', 'emoji_package_id', 'sticker_id'))
+            or any(str(_field(attachment, key)).lower().removeprefix('image/') in ('emoji', 'sticker', 'face', 'emoticon')
+                   for key in ('type', 'image_type', 'sub_type', 'content_type'))
+            or _field(attachment, 'sub_type') in (1, '1')
+            or bool(re.match(r'^(?:https?:)?//gxh\.vip\.qq\.com/club/item/parcel/',
+                             str(_field(attachment, 'url')), re.I)))
+
+
 def clean_display_name(value, limit=12):
     if not isinstance(value, str):
         return ''
@@ -245,6 +257,9 @@ class FullGroupMessage(GroupMessage):
         if isinstance(announcement,dict) and isinstance(announcement.get('content'),str) and announcement['content'].strip():
             data={**data,'content':announcement['content'],'is_announcement':True}
         super().__init__(api, event_id, data)
+        # qq-botpy drops extension fields when constructing attachment objects.
+        for attachment, raw in zip(self.attachments, data.get('attachments') or []):
+            attachment.is_sticker = is_sticker(raw)
         own_ids = {str(v) for v in (robot_id, os.environ.get('QQ_APP_ID')) if v}
         mentions = data.get('mentions') or []
         raw_mentions = [m for m in mentions if isinstance(m, dict)] if isinstance(mentions, list) else []

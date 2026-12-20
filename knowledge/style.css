@@ -76,3 +76,15 @@
 #rem-error{color:#ae3232}
 @media(max-width:1050px){#rem-list .gov-row{grid-template-columns:1fr;padding:18px}#rem-list .actions{margin:0}.rem-toolbar{padding:16px}.rem-toolbar select{max-width:100%}}
 @media(min-width:761px){.sidebar{overflow-y:auto}}
+.image-observations{margin-bottom:20px}
+.image-observations summary{padding:0 24px 18px;cursor:pointer;font-size:13px;color:var(--muted)}
+.image-observations .checkbox{margin:0 24px 14px}
+.image-observations .table-wrap{max-height:360px}
+.image-observations table{white-space:nowrap;min-width:720px}
+.image-observations th{position:sticky;top:0;background:#f7faf7}
+.image-observations summary{font-weight:600;color:inherit}
+.word-history summary{padding-top:18px}
+.word-history .hint{margin:0 24px 16px}
+.word-history table{min-width:540px}
+.word-history td:nth-child(2){white-space:normal;overflow-wrap:anywhere}
+.review-pagination:not([hidden]){display:flex;align-items:center;justify-content:flex-end;gap:12px;padding:12px 24px;color:var(--muted);font-size:13px}

@@ -25,6 +25,7 @@ import botpy.http
 from botpy.http import Route
 from learner import Learner
 from image_history import ImageHistory, read_image_data_url
+from image_moderation import ImageModeration
 from group_summary import GroupSummary, timestamp as summary_timestamp
 from group_impressions import GroupImpressions
 import compat
@@ -808,6 +809,25 @@ class Retriever:
             self._drink_weather_expires = time.monotonic() + 60
             return dict(self._drink_weather) if self._drink_weather else None
 
+    async def report_image_reviews(self, events):
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.post(self.api_root + '/image-review-events',
+                    headers={'Authorization': 'Bearer ' + self.moderation_token},
+                    json={'kb_id': self.kb_id, 'events': events}) as response:
+                if response.status != 200:
+                    raise RuntimeError(f'Image review report HTTP {response.status}')
+                return (await response.json()).get('recorded') is True
+
+    async def review_image(self, image):
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.post(self.api_root + '/group-image-review',
+                    headers={'Authorization': 'Bearer ' + self.token},
+                    json={'kb_id': self.kb_id, 'image_data_urls': [image]}) as response:
+                if response.status != 200:
+                    LOG.warning('IMAGE_REVIEW_HTTP status=%s', response.status)
+                    raise RuntimeError('Image review failed')
+                return (await response.json())['verdict']
+
     async def moderation_settings(self):
         if not self.moderation_token:
             return dict(self._moderation_settings)
@@ -857,6 +877,7 @@ class Retriever:
                         or not 1 <= mute_minutes <= 1440):
                     raise RuntimeError('Invalid harassment mute setting')
                 self._moderation_settings = {'sensitive_words': list(self._moderation_words),
+                                             'image_moderation_enabled': data.get('image_moderation_enabled') is True,
                                              'sensitive_word_expansions': expansions,
                                              'sensitive_split_seconds': split_seconds,
                                              'harassment_warning_enabled': warning_enabled,
@@ -939,6 +960,7 @@ class KnowledgeBot(botpy.Client):
                          log_level=logging.INFO, ext_handlers=False, **kwargs)
         self.retriever, self.seen = retriever, seen
         self.images = ImageHistory(seen.conn)
+        self.image_moderation = ImageModeration(seen.conn, retriever.kb_id, getattr(retriever, 'review_image', None))
         self.summaries = GroupSummary(seen.conn)
         self._recent_recalls = OrderedDict()
         self.impressions = GroupImpressions(seen.conn, retriever, self._review_recall)
@@ -1220,7 +1242,10 @@ class KnowledgeBot(botpy.Client):
             moderation_config.get('sensitive_split_seconds', SPLIT_WINDOW_SECONDS),
             summary_timestamp(message), stop=bool(sexual_matches))
         if not matches and not sexual_matches:
-            return False
+            reviewer = self.image_moderation if moderation_config.get('image_moderation_enabled') is True else None
+            # Observation only. Image verdicts never claim, block or recall a message.
+            await self.images.observe(message, reviewer)
+            return self.seen.moderated(group, message_id)
         if not group or not message_id:
             LOG.warning('MODERATION_RECALL_SKIPPED reason=missing_message_id')
             return True
@@ -1320,6 +1345,10 @@ class KnowledgeBot(botpy.Client):
                 await self.flush_moderation_reports()
             except Exception as exc:
                 LOG.warning('MODERATION_REPORT_FAILED error=%s', type(exc).__name__)
+            try:
+                await self.image_moderation.flush(self.retriever.report_image_reviews)
+            except Exception as exc:
+                LOG.warning('IMAGE_REVIEW_REPORT_FAILED error=%s', type(exc).__name__)
             await asyncio.sleep(30)
 
     async def on_group_member_add(self, event):
@@ -1375,7 +1404,6 @@ class KnowledgeBot(botpy.Client):
         self.summaries.observe(message)
         self.impressions.observe(message)
         self.seen.observe_group_message(message)
-        await self.images.observe(message)
         if self.seen.moderated(str(getattr(message, 'group_openid', '') or ''), str(getattr(message, 'id', '') or '')): return
         if self.learner: self.learner.observe(message)
         if getattr(message,'sweet_learning',{}).get('broadcast'): return
@@ -1398,8 +1426,6 @@ class KnowledgeBot(botpy.Client):
             self.impressions.observe(message)
             stage = 'group_context'
             self.seen.observe_group_message(message)
-            stage = 'image_history'
-            await self.images.observe(message)
             stage = 'learning'
             if self.seen.moderated(str(getattr(message, 'group_openid', '') or ''), str(getattr(message, 'id', '') or '')): return
             if self.learner: self.learner.observe(message)

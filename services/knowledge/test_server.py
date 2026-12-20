@@ -180,6 +180,12 @@ class KnowledgeTests(unittest.TestCase):
             self.assertEqual(req('api/drink-menu', app.LEARN_TOKEN)[0], 403)
             self.assertEqual(req('api/group-welcome')[0], 401)
             self.assertEqual(req('api/moderation-settings', app.MODERATION_TOKEN)[0], 200)
+            self.assertEqual(req('api/image-review-events', app.READ_TOKEN)[0], 403)
+            self.assertEqual(req('api/image-review-events', app.MODERATION_TOKEN)[0], 403)
+            self.assertEqual(req('api/image-review-events', app.MODERATION_TOKEN, {'kb_id':self.kb})[0], 400)
+            self.assertEqual(req('api/image-review-events', app.ADMIN_TOKEN)[0], 200)
+            self.assertEqual(req('api/group-image-review', app.READ_TOKEN, {'kb_id':self.kb})[0], 400)
+            self.assertEqual(req('api/group-image-review', app.MODERATION_TOKEN, {'kb_id':self.kb})[0], 403)
             self.assertEqual(req('api/moderation-recalls', app.MODERATION_TOKEN, {'event_hash':'d' * 64,'terms':['cbz']})[0], 200)
             self.assertEqual(req('api/moderation-recalls', app.MODERATION_TOKEN)[0], 403)
             self.call('POST', 'moderation-recalls', {
