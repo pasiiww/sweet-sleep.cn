@@ -34,10 +34,11 @@ LOG = logging.getLogger('knowledge-bot')
 MEMORY_COMMANDS = ('/记忆', '/清除记忆', '/关闭记忆', '/开启记忆')
 DRINK_COMMAND = '/今天喝什么'
 CREATIVE_COMMANDS = {'/对联': 'couplet', '/俳句': 'haiku'}
+ANNUAL_COMMAND = re.compile(r'/(?:个人)?年度总结(?:\s+([0-9]{4}))?')
 GROUP_COMMANDS = ('/old', '/总结', '/新对话', '/清空上下文', DRINK_COMMAND,
                   *MEMORY_COMMANDS, *CREATIVE_COMMANDS)
 WELCOME_MESSAGE = '欢迎加入午觉糖水铺～我是小铺的社团娘兼客服机器人，主要陪大家聊《蔚蓝档案》同人周边。\n群规与制品相关请先阅读群公告哦～\n棉花娃娃征集请看群公告～\nkei娃开放全款预约中～\n商品、订单或其他问题都可以直接 @ 我提问哦，我会尽力帮忙！'
-HELP = 'DDL 和定时提醒：在群里 @ 我或私聊说“周五下午六点前提醒我交稿”“每天九点在群里提醒大家打卡”。可以查询、修改、暂停或取消。\n群内发送 /总结：总结上次成功总结后、最近10小时、最多400条和15000字以内的聊天。\n群聊或私聊输入 /今天喝什么：结合杭州天气给出两款饮品候选。\n发送 /对联 +上联：请我创作下联；发送 /俳句 +一句话：请我写一首中文俳句。引用消息时优先使用引用内容。\n群内引用图片发送 /old，可查询本群记录次数、首次发送者和时间。\n长期记忆：群内共享、私聊按用户独立；发送 /记忆 查看，/清除记忆 删除，/关闭记忆 暂停，/开启记忆 恢复。\n我是午觉糖水铺的社团娘兼客服机器人，主要陪大家聊《蔚蓝档案》同人周边；有问题在群里直接 @ 我提问哦～\n直接发送问题，或输入：/检索 你的问题\n我会根据知识库资料回答，资料不足时请群主或管理员确认。模型不可用时返回最相关文档。\n群聊回答默认参考本群最近10条发言；同一私聊保留最近30分钟的问答，可发送 /新对话 清空。\n每天每人最多10条对话；俳句和对联合计3次创作额度，群聊和私聊共用，北京时间零点恢复。\n管理员可在群内发送 /身份，获取后台人工接管配置需要的 OpenID。'
+HELP = 'DDL 和定时提醒：在群里 @ 我或私聊说“周五下午六点前提醒我交稿”“每天九点在群里提醒大家打卡”。可以查询、修改、暂停或取消。\n群内发送 /总结：总结上次成功总结后、最近10小时、最多400条和15000字以内的聊天。\n在群里发 /年度总结，公开回顾你本人在本群当年已收录的文字发言。可加空格和上一年的年份。开启年度总结的群单独保留正文366天。\n群聊或私聊输入 /今天喝什么：结合杭州天气给出两款饮品候选。\n发送 /对联 +上联：请我创作下联；发送 /俳句 +一句话：请我写一首中文俳句。引用消息时优先使用引用内容。\n群内引用图片发送 /old，可查询本群记录次数、首次发送者和时间。\n长期记忆：群内共享、私聊按用户独立；发送 /记忆 查看，/清除记忆 删除，/关闭记忆 暂停，/开启记忆 恢复。\n我是午觉糖水铺的社团娘兼客服机器人，主要陪大家聊《蔚蓝档案》同人周边；有问题在群里直接 @ 我提问哦～\n直接发送问题，或输入：/检索 你的问题\n我会根据知识库资料回答，资料不足时请群主或管理员确认。模型不可用时返回最相关文档。\n群聊回答默认参考本群最近10条发言；同一私聊保留最近30分钟的问答，可发送 /新对话 清空。\n每天每人最多10条对话；俳句和对联合计3次创作额度，群聊和私聊共用，北京时间零点恢复。\n管理员可在群内发送 /身份，获取后台人工接管配置需要的 OpenID。'
 SEXUAL_HARASSMENT_TERMS = (
     '🐍米青', '中出', '射你', '操你', '干你', '草你', '肏你', '强奸你',
     '上你', '日你', '睡你', '插你', '摸你胸', '摸你下面', '舔你', '和你做爱',
@@ -80,7 +81,8 @@ def creative_request(text):
 
 def is_group_command(text):
     normalized = normalize(text).lower()
-    return normalized in GROUP_COMMANDS or creative_request(normalized) is not None
+    return (normalized in GROUP_COMMANDS or creative_request(normalized) is not None
+            or ANNUAL_COMMAND.fullmatch(compat.strip_mention_tags(text or '').strip()) is not None)
 
 
 BEIJING_TIMEZONE = timezone(timedelta(hours=8))
@@ -702,6 +704,19 @@ class Retriever:
                     raise RuntimeError('Memory HTTP ' + str(response.status))
                 return await response.json()
 
+
+    async def annual_summary(self, group, member, year, session_id):
+        token = os.environ.get('KB_LEARN_TOKEN', '')
+        if not token:
+            return {'ok': False, 'answer': '本群尚未配置年度总结。'}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=AGENT_REQUEST_TIMEOUT)) as session:
+            async with session.post(self.api_root + '/annual-summary',
+                    headers={'Authorization': 'Bearer ' + token},
+                    json={'kb_id': self.kb_id, 'group_id': group, 'user_id': member,
+                          'year': year, 'session_id': session_id}) as response:
+                if response.status != 200:
+                    raise RuntimeError('Annual summary HTTP ' + str(response.status))
+                return await response.json()
 
     async def summarize(self, transcript, group_id='', trace_meta=None):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=AGENT_REQUEST_TIMEOUT)) as session:
@@ -1509,8 +1524,9 @@ class KnowledgeBot(botpy.Client):
         if not message.id or not self.seen.claim(kind + ':' + message.id):
             LOG.info('MESSAGE_SKIPPED kind=%s reason=duplicate_or_missing_id', kind)
             return
-        if normalize(message.content) == '/总结':
-            await self.summarize(message, kind)
+        annual = ANNUAL_COMMAND.fullmatch(compat.strip_mention_tags(message.content or '').strip())
+        if annual or normalize(message.content) == '/总结':
+            await self.summarize(message, kind, annual)
             await self._ddl_fallback(message, kind)
             return
         session = conversation_key(message, kind, self.retriever.kb_id)
@@ -1528,32 +1544,45 @@ class KnowledgeBot(botpy.Client):
             if not entry[1]:
                 self.conversations.pop(lock_key, None)
 
-    async def summarize(self, message, kind):
+    async def summarize(self, message, kind, annual=None):
         group = getattr(message, 'group_openid', '')
-        if kind != 'group' or not group:
-            await message.reply(content='请在群内发送 /总结。', msg_type=0, msg_seq=1)
+        member = getattr(getattr(message, 'author', None), 'member_openid', '')
+        if kind != 'group' or not group or (annual and not member):
+            hint = '请在群内发送 /年度总结，仅回顾你本人在该群的发言。' if annual else '请在群内发送 /总结。'
+            await message.reply(content=hint, msg_type=0, msg_seq=1)
             return
-        if group in self.summaries.busy:
-            await message.reply(content='本群正在生成总结，请稍候。', msg_type=0, msg_seq=1)
+        if annual:
+            current = datetime.now(timezone(timedelta(hours=8))).year
+            year = int(annual.group(1) or current)
+            if year not in (current, current-1):
+                await message.reply(content=f'目前可查询 {current} 年或 {current-1} 年已收录的发言。', msg_type=0, msg_seq=1)
+                return
+        busy_key = (group, member) if annual else group
+        if busy_key in self.summaries.busy:
+            await message.reply(content='正在生成总结，请稍候。', msg_type=0, msg_seq=1)
             return
-        self.summaries.busy.add(group)
+        self.summaries.busy.add(busy_key)
         result, delivery, sent_text, delivery_error = None, 'failed', '', ''
         try:
-            transcript, checkpoint, count = self.summaries.snapshot(group, summary_timestamp(message))
-            if not transcript:
-                await message.reply(content='当前范围内没有可总结的新内容（已过滤复读和表情包）。', msg_type=0, msg_seq=1)
-                return
-            meta = {'origin': 'qq_group',
-                    'user_id': getattr(getattr(message, 'author', None), 'member_openid', ''),
-                    'session_id': conversation_key(message, kind, self.retriever.kb_id)}
-            result = await self.retriever.summarize(transcript, group, trace_meta=meta)
-            reply = ('刚刚群里主要聊了这些～\n' if result.get('ok') else '') + plain(result['answer'])[:1500]
+            session = conversation_key(message, kind, self.retriever.kb_id)
+            if annual:
+                count = None
+                result = await self.retriever.annual_summary(group, member, year, session)
+                reply = plain(result['answer'])[:1800]
+            else:
+                transcript, checkpoint, count = self.summaries.snapshot(group, summary_timestamp(message))
+                if not transcript:
+                    await message.reply(content='当前范围内没有可总结的新内容（已过滤复读和表情包）。', msg_type=0, msg_seq=1)
+                    return
+                meta = {'origin': 'qq_group', 'user_id': member, 'session_id': session}
+                result = await self.retriever.summarize(transcript, group, trace_meta=meta)
+                reply = ('刚刚群里主要聊了这些～\n' if result.get('ok') else '') + plain(result['answer'])[:1500]
             sent = await message.reply(content=reply, msg_type=0, msg_seq=1)
             if sent:
                 delivery, sent_text = 'delivered', reply
             else:
                 delivery_error = 'EmptyReply'
-            if sent and result.get('ok'):
+            if not annual and sent and result.get('ok'):
                 self.summaries.delivered(group, checkpoint, reply)
             LOG.info('SUMMARY_DELIVERY generated=%s sent=%s messages=%s memory_actions=%s',
                      bool(result.get('ok')), bool(sent), count,
@@ -1563,11 +1592,12 @@ class KnowledgeBot(botpy.Client):
             LOG.warning('SUMMARY_FAILED error=%s', type(exc).__name__)
             try:
                 if not sent_text:
-                    await message.reply(content='总结暂时失败，请稍后重试；总结进度没有更新。', msg_type=0, msg_seq=1)
+                    hint = '年度总结暂时失败，请稍后重试。' if annual else '总结暂时失败，请稍后重试；总结进度没有更新。'
+                    await message.reply(content=hint, msg_type=0, msg_seq=1)
             except Exception:
                 LOG.warning('SUMMARY_REPLY_FAILED')
         finally:
-            self.summaries.busy.discard(group)
+            self.summaries.busy.discard(busy_key)
             if result and result.get('trace_id') and result.get('trace_receipt'):
                 await self.retriever.report_delivery(result, delivery, sent_text, delivery_error)
 

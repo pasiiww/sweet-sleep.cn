@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small, authenticated knowledge service. Python 3.11+, SQLite FTS5, no pip dependencies."""
 import summaries
+import annual
 import impressions
 import harassment_review
 import contextlib
@@ -1116,6 +1117,8 @@ def api(method, path, data, params):
         return memories.request(sys.modules[__name__], data)
     if segments == ['agent', 'private-maintenance'] and method == 'POST':
         return maintenance.respond(sys.modules[__name__], data, use_agent=True)
+    if segments == ['annual-summary'] and method == 'POST':
+        return annual.respond(sys.modules[__name__], data)
     if segments == ['group-summary'] and method == 'POST':
         return summaries.respond(sys.modules[__name__], data)
     if segments == ['group-impressions'] and method == 'POST':
@@ -1541,7 +1544,7 @@ class Handler(BaseHTTPRequestHandler):
                     (parsed.path == '/knowledge/api/moderation-settings' and self.command == 'GET') or
                     (parsed.path in ('/knowledge/api/moderation-recalls', '/knowledge/api/image-review-events') and self.command == 'POST')):
                 fail(403, '审核专用密钥仅可读取审核配置、提交撤回或图片观察事件')
-            if learner and not admin and not (parsed.path in ('/knowledge/api/private-maintenance','/knowledge/api/private-announcement','/knowledge/api/agent/private-maintenance','/knowledge/api/learning/events','/knowledge/api/owner-notifications/claim','/knowledge/api/owner-notifications/ack','/knowledge/api/image-review-recipients') and self.command == 'POST'):
+            if learner and not admin and not (parsed.path in ('/knowledge/api/private-maintenance','/knowledge/api/private-announcement','/knowledge/api/agent/private-maintenance','/knowledge/api/learning/events','/knowledge/api/annual-summary','/knowledge/api/owner-notifications/claim','/knowledge/api/owner-notifications/ack','/knowledge/api/image-review-recipients') and self.command == 'POST'):
                 fail(403, '学习密钥仅可提交聊天事件或受 OpenID 白名单约束的私聊维护')
             read_paths = (parsed.path in ('/knowledge/api/retrieve', '/knowledge/api/answer', '/knowledge/api/agent/answer', '/knowledge/api/agent/creative', '/knowledge/api/agent/memory', '/knowledge/api/trace-delivery', '/knowledge/api/group-summary', '/knowledge/api/group-impressions', '/knowledge/api/group-image-review', '/knowledge/api/group-harassment-review', '/knowledge/api/group-impression-recalls', '/knowledge/api/ddl-delivery') and self.command == 'POST') or (parsed.path in ('/knowledge/api/group-welcome', '/knowledge/api/drink-menu', '/knowledge/api/drink-weather') and self.command == 'GET')
             if not admin and not learner and not moderator and not read_paths:

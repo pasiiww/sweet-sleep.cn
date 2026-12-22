@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 from datetime import datetime, timezone
 
 import answers
+import annual
 import entities
 import learning_context
 
@@ -51,6 +52,7 @@ def clean_member_name(value):
 
 
 def initialize(c):
+    annual.initialize(c)
     c.executescript('''
     CREATE TABLE IF NOT EXISTS learning_settings (kb_id TEXT PRIMARY KEY REFERENCES bases(id) ON DELETE CASCADE, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS learning_events (
@@ -165,6 +167,7 @@ def ingest(c, kb_id, data):
     inserted=c.execute('INSERT OR IGNORE INTO learning_events(kb_id,group_id,message_id,member_id,member_name,qq,content,at,received,is_reply,reference,msg_idx,mentions,member_role,raw_content) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                       (kb_id,group,message,member,member_name,qq,content,at,time.time(),int(is_reply),json.dumps(reference),str(data.get('msg_idx',''))[:200],json.dumps(mentions),role,str(data.get('raw_content',content))[:4000])).rowcount
     if not inserted:return {'accepted':False,'reason':'duplicate'}
+    annual.observe(c, kb_id, group, member, at, message, content)
     if qq and (is_reply or mentions):
         batch=c.execute('SELECT * FROM learning_events WHERE kb_id=? AND group_id=? AND message_id=?',(kb_id,group,message)).fetchall()
         return {'accepted':True,'job_id':enqueue(c,kb_id,group,cfg,batch,'quoted_reply' if is_reply else 'member_mention'),'pending':0}
@@ -474,6 +477,7 @@ def run_once(app):
 
 
 def cleanup(c):
+    annual.cleanup(c)
     c.execute('DELETE FROM learning_events WHERE received<?',(time.time()-7*86400,))
     c.execute('DELETE FROM learning_jobs WHERE created<?',(time.time()-7*86400,))
 

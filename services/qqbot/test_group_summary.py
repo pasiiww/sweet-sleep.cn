@@ -26,6 +26,24 @@ class SummaryTests(unittest.IsolatedAsyncioTestCase):
             timestamp=datetime.fromtimestamp(self.now+offset, timezone.utc).isoformat(),
             author=SimpleNamespace(member_openid='u'), reply=AsyncMock(return_value={'id':'reply'}))
 
+    async def test_annual_only_sender_dedup_and_no_checkpoint(self):
+        result = {'ok': True, 'answer': '年度总结', 'trace_id': 't', 'trace_receipt': 'r'}
+        self.retriever.annual_summary = AsyncMock(return_value=result)
+        query = self.message('annual', '/年度总结')
+        query.sweet_learning = {'reference': {'member_id': 'other'}, 'mentions': ['other']}
+        await self.bot.on_group_message_create(query)
+        await self.bot.on_group_at_message_create(query)
+        self.retriever.annual_summary.assert_awaited_once()
+        self.assertEqual(self.retriever.annual_summary.call_args.args[:2], ('g', 'u'))
+        self.retriever.summarize.assert_not_called()
+        self.retriever.report_delivery.assert_awaited_once_with(result, 'delivered', '年度总结', '')
+        self.assertIsNone(self.seen.conn.execute('SELECT * FROM summary_checkpoint').fetchone())
+        self.assertFalse(self.bot.summaries.busy)
+        query = self.message('private', '/个人年度总结')
+        await self.bot.answer(query, 'c2c')
+        self.assertIn('群内', query.reply.call_args.kwargs['content'])
+        self.retriever.annual_summary.assert_awaited_once()
+
     async def test_command_checkpoint_success_no_model_on_empty_and_group_isolation(self):
         await self.bot.on_group_message_create(self.message('one','明天晚上八点公布结果',-3,name='超过十二字的群昵称样例长长长'))
         await self.bot.on_group_message_create(self.message('other','别的群的秘密',-2,'other'))
